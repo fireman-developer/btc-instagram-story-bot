@@ -1,0 +1,23 @@
+# Secrets & persistent runtime data (never commit)
+.env
+data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.zip
+
+# Python / Virtual Environments / Caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.ruff_cache/
+.pytest_cache/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,24 @@
+[Unit]
+Description=Bitcoin Real-Time Price Instagram Automation Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/btc-post-ig-bot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/btc-post-ig-bot/.venv/bin/python /opt/btc-post-ig-bot/main.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=btc-bot
+
+# Hardening options
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

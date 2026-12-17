@@ -1,0 +1,94 @@
+{
+  "timezone": "Asia/Tehran",
+  "price_mode": "both",
+  "scheduler": {
+    "base_hours": [
+      "12:00",
+      "20:00"
+    ],
+    "jitter_minutes_min": -30,
+    "jitter_minutes_max": 30,
+    "daily_plan_hour": 0,
+    "daily_plan_minute": 5,
+    "catch_up_window_minutes": 45
+  },
+  "proxy": {
+    "enabled": false
+  },
+  "price": {
+    "currency_symbol": "$",
+    "decimal_places": 0,
+    "min_valid_usd": 1000.0,
+    "max_valid_usd": 10000000.0,
+    "irt_unit": "irt",
+    "irt_decimal_places": 0,
+    "irt_prefix": "",
+    "irt_suffix": " تومان",
+    "irt_persian_digits": true,
+    "min_valid_irt": 100000000.0,
+    "max_valid_irt": 10000000000000.0,
+    "request_timeout_seconds": 10,
+    "max_retries": 3,
+    "backoff_base_seconds": 2.0
+  },
+  "image": {
+    "template_path": "assets/template.png",
+    "output_dir": "data/temp",
+    "jpeg_quality": 95,
+    "target_aspect_ratio": "original",
+    "en_font_path": "assets/fonts/Inter-Bold.ttf",
+    "fa_font_path": "assets/fonts/Vazirmatn-Bold.ttf",
+    "usd_price": {
+      "left_x": 500,
+      "center_y": 1880,
+      "en_font_path": "assets/fonts/Inter-Bold.ttf",
+      "fa_font_path": "assets/fonts/Vazirmatn-Bold.ttf",
+      "font_size": 96,
+      "color": "#FFFFFF",
+      "prefix": "",
+      "suffix": "",
+      "is_rtl": false,
+      "persian_digits": false
+    },
+    "irt_price": {
+      "left_x": 500,
+      "center_y": 1570,
+      "en_font_path": "assets/fonts/Inter-Bold.ttf",
+      "fa_font_path": "assets/fonts/Vazirmatn-Bold.ttf",
+      "font_size": 76,
+      "color": "#FFFFFF",
+      "prefix": "",
+      "suffix": "",
+      "is_rtl": true,
+      "persian_digits": true
+    },
+    "datetime_text": {
+      "enabled": true,
+      "format": "{jalali_date} - {time}",
+      "time_format": "%H:%M",
+      "jalali_date_format": "%Y/%m/%d",
+      "gregorian_date_format": "%Y-%m-%d",
+      "persian_digits": true,
+      "left_x": 990,
+      "center_y": 1880,
+      "en_font_path": "assets/fonts/Inter-Regular.ttf",
+      "fa_font_path": "assets/fonts/Vazirmatn-Regular.ttf",
+      "font_size": 56,
+      "color": "#FFFFFF",
+      "is_rtl": true
+    }
+  },
+  "instagram": {
+    "session_path": "data/session.json",
+    "warmup_min_delay_seconds": 4.0,
+    "warmup_max_delay_seconds": 12.0,
+    "warmup_actions_count": 2
+  },
+  "database": {
+    "path": "data/bot.db"
+  },
+  "logging": {
+    "level": "INFO",
+    "file_path": "data/bot.log"
+  }
+}
