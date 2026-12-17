@@ -27,6 +27,7 @@ from main import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_ENV_PATH,
     BotOrchestrator,
+    flush_telegram_logs,
     load_config,
     normalize_config_paths,
 )
@@ -182,6 +183,45 @@ class DesktopBotController:
                 self.scheduler.shutdown(wait=False)
                 self.scheduler = None
                 logger.info("Background scheduler stopped cleanly.")
+        flush_telegram_logs(timeout=2.0)
+
+    def send_logs_to_telegram(self, lines_count: int = 80) -> bool:
+        """Send recent operational logs / bot.log snapshot to Telegram."""
+        entries, _ = self.log_handler.get_entries(after_seq=0)
+        formatted_lines = [
+            f"{e['timestamp']} | {e['level']:<8} | {e['logger']} | {e['message']}"
+            for e in entries[-lines_count:]
+        ]
+        return self.orchestrator.notifier.send_log_report(
+            title="Live Control Panel Log Export",
+            reason="Manual export by admin from Desktop GUI",
+            log_lines=formatted_lines or None,
+            lines_count=lines_count,
+        )
+
+    def send_test_error_to_telegram(self) -> bool:
+        """Send a simulated structured error alert with traceback and recent log tail."""
+        entries, _ = self.log_handler.get_entries(after_seq=0)
+        recent = [
+            f"{e['timestamp']} | {e['level']:<8} | {e['logger']} | {e['message']}"
+            for e in entries[-12:]
+        ]
+        sample_tb = (
+            "Traceback (most recent call last):\n"
+            '  File "main.py", line 273, in execute_slot_story\n'
+            "    media_id = self.ig_client.publish_story(...)\n"
+            "RuntimeError: Simulated error alert test from Windows Desktop Control Panel"
+        )
+        return self.orchestrator.notifier.notify_error(
+            title="Test Error Alert (Diagnostic)",
+            details="Simulated RuntimeError triggered manually to verify Telegram error log pipeline.",
+            level="ERROR",
+            traceback_text=sample_tb,
+            logger_name="btc_ig_bot.gui",
+            context={"Source": "Desktop GUI Test", "Stage": "diagnostic_check"},
+            recent_logs=recent,
+            attach_log_file=False,
+        )
 
     def start_scheduler(self) -> bool:
         with self._scheduler_lock:
@@ -852,6 +892,14 @@ class BotDesktopWindow:
         self._make_button(
             log_ctrl, "Clear View", self._clear_log_view, variant="secondary", padx=9, pady=3
         ).pack(side="right")
+        self._make_button(
+            log_ctrl,
+            "Send Logs to Telegram",
+            self._on_send_logs_telegram,
+            variant="secondary",
+            padx=9,
+            pady=3,
+        ).pack(side="right", padx=(0, 6))
 
         log_wrap = tk.Frame(log_card, bg=BG_SURFACE)
         log_wrap.pack(fill="both", expand=True, padx=12, pady=(0, 10))
@@ -1188,6 +1236,9 @@ class BotDesktopWindow:
         self.var_warmup_max = tk.StringVar()
         self.var_proxy_enabled = tk.BooleanVar()
         self.var_replan_on_save = tk.BooleanVar(value=True)
+        self.var_tg_alerts_enabled = tk.BooleanVar(value=True)
+        self.var_tg_min_level = tk.StringVar(value="ERROR")
+        self.var_tg_cooldown = tk.StringVar(value="60")
 
         self._add_labeled_entry(sg, 0, 0, "base_hours (comma sep)", self.var_base_hours, width=22)
         self._add_labeled_entry(sg, 0, 1, "timezone", self.var_timezone, width=20)
@@ -1200,6 +1251,8 @@ class BotDesktopWindow:
         self._add_labeled_entry(sg, 4, 0, "warmup_actions_count (1-2)", self.var_warmup_count, width=12)
         self._add_labeled_entry(sg, 4, 1, "warmup_min_delay_seconds", self.var_warmup_min, width=12)
         self._add_labeled_entry(sg, 5, 0, "warmup_max_delay_seconds", self.var_warmup_max, width=12)
+        self._add_labeled_combo(sg, 6, 0, "telegram.min_log_level", self.var_tg_min_level, ["WARNING", "ERROR", "CRITICAL"])
+        self._add_labeled_entry(sg, 6, 1, "telegram.cooldown_seconds", self.var_tg_cooldown, width=12)
 
         chk = tk.Frame(sg, bg=BG_SURFACE)
         chk.grid(row=5, column=1, sticky="w", pady=(14, 0))
@@ -1207,6 +1260,16 @@ class BotDesktopWindow:
             chk,
             text="Enable Proxy (proxy.enabled)",
             variable=self.var_proxy_enabled,
+            bg=BG_SURFACE,
+            fg=TEXT_PRIMARY,
+            selectcolor=BG_ELEVATED,
+            activebackground=BG_SURFACE,
+            font=FONT_SMALL,
+        ).pack(anchor="w")
+        tk.Checkbutton(
+            chk,
+            text="Auto-forward error logs to Telegram",
+            variable=self.var_tg_alerts_enabled,
             bg=BG_SURFACE,
             fg=TEXT_PRIMARY,
             selectcolor=BG_ELEVATED,
@@ -1310,6 +1373,12 @@ class BotDesktopWindow:
         self._make_button(
             env_actions, "Save .env & Reload", self._on_save_env, variant="success"
         ).pack(side="right")
+        self._make_button(
+            env_actions,
+            "Test Error Alert",
+            self._on_test_error_telegram,
+            variant="secondary",
+        ).pack(side="right", padx=(0, 6))
 
     def _add_labeled_entry(
         self,
@@ -1380,6 +1449,11 @@ class BotDesktopWindow:
         self.var_proxy_enabled.set(bool(cfg.get("proxy", {}).get("enabled", False)))
         self.var_log_level.set(str(cfg.get("logging", {}).get("level", "INFO")))
 
+        tg = cfg.get("telegram", {})
+        self.var_tg_alerts_enabled.set(bool(tg.get("error_alerts_enabled", True)))
+        self.var_tg_min_level.set(str(tg.get("min_log_level", "ERROR")).upper())
+        self.var_tg_cooldown.set(str(tg.get("cooldown_seconds", 60)))
+
         ig = cfg.get("instagram", {})
         self.var_warmup_count.set(str(ig.get("warmup_actions_count", 2)))
         self.var_warmup_min.set(str(ig.get("warmup_min_delay_seconds", 4.0)))
@@ -1442,6 +1516,10 @@ class BotDesktopWindow:
 
         cfg["proxy"]["enabled"] = bool(self.var_proxy_enabled.get())
         cfg.setdefault("logging", {})["level"] = self.var_log_level.get().strip()
+        tg = cfg.setdefault("telegram", {})
+        tg["error_alerts_enabled"] = bool(self.var_tg_alerts_enabled.get())
+        tg["min_log_level"] = self.var_tg_min_level.get().strip().upper() or "ERROR"
+        tg["cooldown_seconds"] = max(0, int(float(self.var_tg_cooldown.get())))
 
         ig = cfg["instagram"]
         ig["warmup_actions_count"] = int(self.var_warmup_count.get())
@@ -2069,17 +2147,44 @@ class BotDesktopWindow:
             messagebox.showerror("SessionID Error", str(exc), parent=self.root)
 
     def _on_test_telegram(self) -> None:
-        ok = self.controller.orchestrator.notifier.send_message(
-            "<b>BTC IG Story Bot</b>\nTest alert from Windows Desktop Control Panel."
-        )
+        self._set_status("Sending Telegram diagnostic ping...")
+
+        def _worker() -> None:
+            ok = self.controller.orchestrator.notifier.send_message(
+                "<b>[TEST] BTC IG Story Bot</b>\n"
+                "Connection OK from Windows Desktop Control Panel."
+            )
+            self.root.after(0, lambda: self._finish_telegram_action(ok, "Test message sent successfully."))
+
+        threading.Thread(target=_worker, name="gui-tg-test", daemon=True).start()
+
+    def _on_test_error_telegram(self) -> None:
+        self._set_status("Sending sample structured error report to Telegram...")
+
+        def _worker() -> None:
+            ok = self.controller.send_test_error_to_telegram()
+            self.root.after(0, lambda: self._finish_telegram_action(ok, "Test error alert sent to Telegram."))
+
+        threading.Thread(target=_worker, name="gui-tg-err-test", daemon=True).start()
+
+    def _on_send_logs_telegram(self) -> None:
+        self._set_status("Uploading recent bot logs to Telegram...")
+
+        def _worker() -> None:
+            ok = self.controller.send_logs_to_telegram(lines_count=80)
+            self.root.after(0, lambda: self._finish_telegram_action(ok, "Recent logs uploaded to Telegram."))
+
+        threading.Thread(target=_worker, name="gui-tg-logs", daemon=True).start()
+
+    def _finish_telegram_action(self, ok: bool, success_msg: str) -> None:
         if ok:
-            self._set_status("Telegram test message sent.")
-            messagebox.showinfo("Telegram", "Test message sent successfully.", parent=self.root)
+            self._set_status(success_msg)
+            messagebox.showinfo("Telegram", success_msg, parent=self.root)
         else:
-            self._set_status("Telegram test failed.", is_error=True)
+            self._set_status("Telegram send failed.", is_error=True)
             messagebox.showerror(
                 "Telegram Error",
-                "Failed to send message. Check TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID.",
+                "Failed to send to Telegram. Check TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID.",
                 parent=self.root,
             )
 

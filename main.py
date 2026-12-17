@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 from database import Database
 from image_generator import ImageGenerator
 from instagram_client import InstagramBotClient, InstagramCircuitBreakerError
-from notifier import TelegramNotifier
+from notifier import TelegramLogHandler, TelegramNotifier
 from price_fetcher import VALID_PRICE_MODES, PriceFetcher
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -157,14 +157,77 @@ def setup_logging(config: dict[str, Any]) -> None:
 
     # Reduce noisy third-party HTTP logs while keeping actionable warnings
     logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.getLogger("requests").setLevel(logging.WARNING)
     logging.getLogger("apscheduler").setLevel(logging.INFO)
 
 
-def build_notifier_from_env() -> TelegramNotifier:
-    """Instantiate TelegramNotifier from environment variables."""
+def get_attached_telegram_handler() -> TelegramLogHandler | None:
+    """Return the active root TelegramLogHandler if one is registered."""
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, TelegramLogHandler):
+            return handler
+    return None
+
+
+def sync_telegram_log_handler(
+    config: dict[str, Any],
+    notifier: TelegramNotifier,
+    attach_if_missing: bool = False,
+) -> TelegramLogHandler | None:
+    """Update or attach the global Telegram ERROR/CRITICAL log forwarding handler."""
+    tg_cfg = config.get("telegram", {})
+    enabled = bool(tg_cfg.get("error_alerts_enabled", True))
+    min_level = str(tg_cfg.get("min_log_level", "ERROR")).upper()
+    cooldown = float(tg_cfg.get("cooldown_seconds", 60.0))
+    context_lines = int(tg_cfg.get("include_recent_logs", 12))
+    attach_file = bool(tg_cfg.get("attach_full_traceback_file", True))
+
+    handler = get_attached_telegram_handler()
+    if handler is None:
+        if not attach_if_missing:
+            return None
+        level_int = getattr(logging, min_level, logging.ERROR)
+        handler = TelegramLogHandler(
+            notifier=notifier,
+            trigger_level=level_int,
+            cooldown_seconds=cooldown,
+            context_lines=context_lines,
+            attach_full_traceback_file=attach_file,
+            enabled=enabled,
+        )
+        logging.getLogger().addHandler(handler)
+    else:
+        handler.update_notifier(notifier)
+        handler.update_settings(
+            enabled=enabled,
+            min_log_level=min_level,
+            cooldown_seconds=cooldown,
+            context_lines=context_lines,
+            attach_full_traceback_file=attach_file,
+        )
+    notifier._recent_log_provider = handler.get_recent_logs
+    return handler
+
+
+def flush_telegram_logs(timeout: float = 5.0) -> None:
+    """Flush any queued Telegram error log alerts before process shutdown."""
+    handler = get_attached_telegram_handler()
+    if handler is not None:
+        handler.flush(timeout=timeout)
+
+
+def build_notifier_from_env(config: dict[str, Any] | None = None) -> TelegramNotifier:
+    """Instantiate TelegramNotifier from environment variables and config context."""
+    log_file = config.get("logging", {}).get("file_path") if config else None
+    tz_name = str(config.get("timezone", "Asia/Tehran")) if config else "Asia/Tehran"
+    handler = get_attached_telegram_handler()
     return TelegramNotifier(
         bot_token=os.getenv("TELEGRAM_BOT_TOKEN"),
         admin_chat_id=os.getenv("TELEGRAM_ADMIN_CHAT_ID"),
+        account_label=os.getenv("IG_USERNAME"),
+        log_file_path=log_file,
+        timezone_name=tz_name,
+        recent_log_provider=handler.get_recent_logs if handler else None,
     )
 
 
@@ -231,7 +294,10 @@ class BotOrchestrator:
         self.tz = ZoneInfo(self.tz_name)
 
         self.db = Database(self.config["database"]["path"], timezone_name=self.tz_name)
-        self.notifier = build_notifier_from_env()
+        self.notifier = build_notifier_from_env(self.config)
+        self.telegram_handler = sync_telegram_log_handler(
+            self.config, self.notifier, attach_if_missing=True
+        )
         self.price_fetcher = PriceFetcher(timezone_name=self.tz_name)
         self.image_generator = ImageGenerator(timezone_name=self.tz_name)
         self.ig_client = build_instagram_client_from_env(self.notifier)
@@ -239,6 +305,12 @@ class BotOrchestrator:
     def _reload_runtime_config(self) -> dict[str, Any]:
         """Hot-reload config.json before planning or publishing."""
         self.config = normalize_config_paths(load_config(self.config_path))
+        self.notifier.log_file_path = (
+            Path(self.config["logging"]["file_path"])
+            if self.config.get("logging", {}).get("file_path")
+            else None
+        )
+        sync_telegram_log_handler(self.config, self.notifier, attach_if_missing=True)
         return self.config
 
     def execute_slot_story(self, slot_id: int) -> bool:
@@ -255,12 +327,15 @@ class BotOrchestrator:
 
         formatted_price: str | None = None
         rendered_image_path: Path | None = None
+        stage = "config_reload"
         try:
             cfg = self._reload_runtime_config()
             price_mode = cfg["price_mode"]
+            stage = "fetch_prices"
             price_result = self.price_fetcher.fetch_prices(cfg["price"], price_mode=price_mode)
             formatted_price = price_result.primary_display
 
+            stage = "render_story_image"
             now_tehran = datetime.now(self.tz)
             rendered_image_path = self.image_generator.render_story_image(
                 image_cfg=cfg["image"],
@@ -270,12 +345,14 @@ class BotOrchestrator:
                 rendered_at=now_tehran,
             )
 
+            stage = "publish_story"
             media_id = self.ig_client.publish_story(
                 image_path=rendered_image_path,
                 config=cfg,
                 slot_info=slot_info,
             )
 
+            stage = "cleanup_temp"
             # Delete temporary rendered JPEG immediately after photo_upload_to_story() succeeds
             try:
                 rendered_image_path.unlink(missing_ok=True)
@@ -283,6 +360,7 @@ class BotOrchestrator:
             except OSError as cleanup_exc:
                 logger.warning("Failed to delete temp image %s: %s", rendered_image_path, cleanup_exc)
 
+            stage = "db_mark_completed"
             self.db.mark_completed(
                 slot_id=slot_id,
                 btc_price=formatted_price,
@@ -298,16 +376,35 @@ class BotOrchestrator:
             return True
 
         except InstagramCircuitBreakerError as exc:
-            self.db.mark_failed(slot_id, str(exc), btc_price=formatted_price)
+            self.db.mark_failed(slot_id, f"[{stage}] {exc}", btc_price=formatted_price)
             return False
 
         except Exception as exc:  # noqa: BLE001 - top-level slot boundary records any failure in SQLite
             err_trace = traceback.format_exc()
-            logger.error("Slot %s failed: %s\n%s", slot_info, exc, err_trace)
-            self.db.mark_failed(slot_id, f"{type(exc).__name__}: {exc}", btc_price=formatted_price)
+            logger.error(
+                "Slot %s failed at stage [%s]: %s\n%s",
+                slot_info,
+                stage,
+                exc,
+                err_trace,
+                extra={"telegram_handled": True},
+            )
+            self.db.mark_failed(
+                slot_id,
+                f"[{stage}] {type(exc).__name__}: {exc}",
+                btc_price=formatted_price,
+            )
             self.notifier.notify_error(
                 title=f"Story Failed ({slot_info})",
                 details=f"{type(exc).__name__}: {exc}",
+                level="ERROR",
+                traceback_text=err_trace,
+                logger_name=logger.name,
+                context={
+                    "Slot": slot_info,
+                    "Stage": stage,
+                    "Price": formatted_price or "N/A",
+                },
             )
             return False
 
@@ -368,12 +465,22 @@ class BotOrchestrator:
             self.notifier.notify_error(
                 title=f"Stale RUNNING Slot Recovered ({slot['slot_date']} @ {slot['base_hour']})",
                 details=msg,
+                level="WARNING",
+                logger_name=logger.name,
+                context={
+                    "Slot ID": slot["id"],
+                    "Slot": f"{slot['slot_date']} @ {slot['base_hour']}",
+                },
+                attach_log_file=False,
             )
 
     def reload_credentials(self, env_path: Path = DEFAULT_ENV_PATH) -> None:
         """Reload .env credentials into notifier and Instagram client without restarting."""
         load_dotenv(dotenv_path=env_path, override=True)
-        self.notifier = build_notifier_from_env()
+        self.notifier = build_notifier_from_env(self.config)
+        self.telegram_handler = sync_telegram_log_handler(
+            self.config, self.notifier, attach_if_missing=True
+        )
         self.ig_client = build_instagram_client_from_env(self.notifier)
 
     def _register_daily_planner(self, scheduler: BaseScheduler) -> None:
@@ -503,7 +610,8 @@ class BotOrchestrator:
 
 def run_login_only(config: dict[str, Any]) -> int:
     """Interactive login mode to generate persistent data/session.json."""
-    notifier = build_notifier_from_env()
+    notifier = build_notifier_from_env(config)
+    sync_telegram_log_handler(config, notifier, attach_if_missing=True)
     ig_client = build_instagram_client_from_env(notifier)
     session_path = ig_client.interactive_login(config)
     print(f"\nLogin successful. Persistent session saved to: {session_path}")
@@ -591,20 +699,29 @@ def main() -> int:
     config = normalize_config_paths(load_config(args.config))
     setup_logging(config)
 
-    if args.login_only:
-        return run_login_only(config)
-    if args.test_render:
-        return run_test_render(config)
-    if args.run_now:
-        return run_now(args.config)
-    if args.gui:
-        from gui_app import run_gui
+    notifier = build_notifier_from_env(config)
+    sync_telegram_log_handler(config, notifier, attach_if_missing=True)
 
-        return run_gui(config_path=args.config)
+    try:
+        if args.login_only:
+            return run_login_only(config)
+        if args.test_render:
+            return run_test_render(config)
+        if args.run_now:
+            return run_now(args.config)
+        if args.gui:
+            from gui_app import run_gui
 
-    orchestrator = BotOrchestrator(config_path=args.config)
-    orchestrator.run_daemon()
-    return 0
+            return run_gui(config_path=args.config)
+
+        orchestrator = BotOrchestrator(config_path=args.config)
+        orchestrator.run_daemon()
+        return 0
+    except Exception as exc:
+        logger.critical("Fatal unhandled exception in main(): %s", exc, exc_info=True)
+        raise
+    finally:
+        flush_telegram_logs(timeout=5.0)
 
 
 if __name__ == "__main__":

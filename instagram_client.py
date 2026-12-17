@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -441,16 +442,26 @@ class InstagramBotClient:
 
     def _trigger_circuit_breaker(self, exc: Exception, slot_info: str) -> None:
         exc_name = type(exc).__name__
+        tb_text = traceback.format_exc()
+        response_details = None
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            status_code = getattr(resp, "status_code", "?")
+            body_preview = str(getattr(resp, "text", "") or "")[:400]
+            response_details = f"HTTP {status_code}: {body_preview}"
         logger.critical(
             "SAFETY CIRCUIT BREAKER [%s] triggered on slot %s: %s",
             exc_name,
             slot_info,
             exc,
+            extra={"telegram_handled": True},
         )
         self.notifier.notify_circuit_breaker(
             exception_name=exc_name,
             details=str(exc),
             slot_info=slot_info,
+            traceback_text=tb_text,
+            response_details=response_details,
         )
         raise InstagramCircuitBreakerError(f"{exc_name}: {exc}") from exc
 

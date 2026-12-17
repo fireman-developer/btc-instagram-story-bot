@@ -90,5 +90,12 @@
   "logging": {
     "level": "INFO",
     "file_path": "data/bot.log"
+  },
+  "telegram": {
+    "error_alerts_enabled": true,
+    "min_log_level": "ERROR",
+    "cooldown_seconds": 60,
+    "include_recent_logs": 12,
+    "attach_full_traceback_file": true
   }
 }
