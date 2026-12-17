@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import os
 import random
@@ -305,11 +306,47 @@ _TSV_CONTEXT_RE = re.compile(r'"two_step_verification_context"\s*(?:,|:\s*)"([^"
 _CTX_DATA_RE = re.compile(r'"context_data"\s*(?:,|:\s*)"([^"]+)"')
 
 
+_BLOKS_UI_NOISE_WORDS = frozenset(
+    {
+        "column",
+        "row",
+        "center",
+        "stretch",
+        "absolute",
+        "relative",
+        "button",
+        "click",
+        "visible",
+        "hidden",
+        "start",
+        "end",
+        "header",
+        "close",
+        "flex",
+        "auto",
+        "none",
+        "bold",
+        "normal",
+        "regular",
+        "medium",
+        "semibold",
+        "light",
+        "primary",
+        "secondary",
+        "outline",
+        "optimistic vf app lite",
+        "optimistic vf app",
+    }
+)
+
+
 def _is_human_bloks_text(s: str) -> bool:
     stripped = s.strip()
     if len(stripped) < 4 or len(stripped) > 220:
         return False
     lower = stripped.lower()
+    if lower in _BLOKS_UI_NOISE_WORDS:
+        return False
     if lower.startswith(("(", "{", "[", "http://", "https://", "com.bloks.", "bk.", "ig.", "caa_")):
         return False
     if any(ch in stripped for ch in ("(", ")", "{", "}", "\\", '"')):
@@ -323,6 +360,61 @@ def _is_human_bloks_text(s: str) -> bool:
         if len(stripped) < 5:
             return False
     return any(ch.isalpha() for ch in stripped)
+
+
+def extract_bloks_server_params(client: Any, payload: Any, app_id: str) -> dict[str, Any]:
+    """Extract literal static server_params bound to app_id inside a Bloks AST response."""
+    collect_fn = getattr(client, "_bloks_collect_strings", None)
+    paren_fn = getattr(client, "_bloks_parenthesized_expression", None)
+    items_fn = getattr(client, "_bloks_expression_items", None)
+    if not (callable(collect_fn) and callable(paren_fn) and callable(items_fn)):
+        return {}
+
+    strings: list[str] = []
+    try:
+        collect_fn(payload, strings)
+    except Exception:  # noqa: BLE001
+        return {}
+
+    anchor = re.compile(re.escape(json.dumps(app_id)))
+    extracted: dict[str, Any] = {}
+    for text in strings:
+        for found in anchor.finditer(text):
+            map_start = text.find("(f4i", found.end())
+            if map_start < 0:
+                continue
+            next_app = _BLOKS_APP_RE.search(text, found.end())
+            if next_app and next_app.start() < map_start:
+                continue
+            expression = paren_fn(text, map_start)
+            while expression:
+                items = items_fn(expression)
+                if len(items) != 3 or items[0] != "f4i":
+                    break
+                keys = items_fn(items[1])
+                values = items_fn(items[2])
+                if keys[:1] != ["dkc"] or values[:1] != ["dkc"] or len(keys) != len(values):
+                    break
+                next_expr = ""
+                for key_tok, val_tok in zip(keys[1:], values[1:]):
+                    if not key_tok.startswith('"'):
+                        continue
+                    try:
+                        key_name = json.loads(key_tok)
+                    except ValueError:
+                        continue
+                    if key_name == "server_params":
+                        next_expr = val_tok
+                        continue
+                    if val_tok.startswith('"') or val_tok in ("true", "false") or re.fullmatch(r"-?\d+", val_tok):
+                        try:
+                            extracted[key_name] = json.loads(val_tok)
+                        except ValueError:
+                            pass
+                expression = next_expr
+            if extracted:
+                return extracted
+    return extracted
 
 
 def extract_bloks_screen_info(client: Any, payload: Any) -> dict[str, Any]:
@@ -694,9 +786,17 @@ class InstagramBotClient:
         app_id: str,
         context_data: str,
         domain: str | None = None,
+        extra_server_params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Invoke a generic com.bloks.www.ap.two_step_verification.* app or async action."""
+        """Invoke a Bloks two-step verification app or async action with extracted server_params."""
+        base_server: dict[str, Any] = dict(extra_server_params or {})
+        if context_data and "context_data" not in base_server:
+            base_server["context_data"] = context_data
+
         if "async" in app_id:
+            base_server.setdefault("INTERNAL__latency_qpl_marker_id", 36707139)
+            base_server.setdefault("INTERNAL__latency_qpl_instance_id", int(time.time() * 1000))
+            base_server.setdefault("device_id", client.uuid)
             params = {
                 "client_input_params": {
                     "auth_secure_device_id": "",
@@ -707,25 +807,18 @@ class InstagramBotClient:
                     "device_id": client.android_device_id,
                     "machine_id": client.mid,
                 },
-                "server_params": {
-                    "context_data": context_data,
-                    "INTERNAL__latency_qpl_marker_id": 36707139,
-                    "INTERNAL__latency_qpl_instance_id": int(time.time() * 1000),
-                    "device_id": client.uuid,
-                },
+                "server_params": base_server,
             }
             return client.bloks_async_action(app_id, params, domain=domain, login=True)
 
         screen_slug = app_id.rsplit(".", 1)[-1]
+        base_server.setdefault("show_close_button", 0)
+        base_server.setdefault("device_id", client.uuid)
+        base_server.setdefault("INTERNAL_INFRA_screen_id", screen_slug)
+        base_server.setdefault("is_dismissable", 1)
         params = {
             "client_input_params": {"aac": getattr(client, "caa_aac", "")},
-            "server_params": {
-                "context_data": context_data,
-                "show_close_button": 0,
-                "device_id": client.uuid,
-                "INTERNAL_INFRA_screen_id": screen_slug,
-                "is_dismissable": 1,
-            },
+            "server_params": base_server,
         }
         return client.bloks_app(app_id, params, domain=domain, login=True)
 
@@ -898,17 +991,29 @@ class InstagramBotClient:
                             " | ".join(screen_info["readable_lines"]),
                         )
 
-                    # Discover polling actions vs 'Try another way' / code-entry alternatives
+                    # Discover polling actions (prioritize has_been_allowed.async before approve_async)
                     sub_contexts = screen_info.get("app_contexts") or {}
-                    poll_actions = [
-                        (aid, sub_contexts.get(aid) or screen_info.get("fallback_context_data") or approve_ctx)
+                    raw_polls = [
+                        (
+                            aid,
+                            sub_contexts.get(aid) or screen_info.get("fallback_context_data") or approve_ctx,
+                            extract_bloks_server_params(client, approve_screen, aid),
+                        )
                         for aid in screen_info["apps"]
                         if aid not in (ap_entry, ap_approve, ap_approve_help)
-                        and any(k in aid.lower() for k in ("async", "poll", "check", "approve"))
+                        and any(k in aid.lower() for k in ("async", "poll", "check", "approve", "allowed"))
                         and not any(k in aid.lower() for k in ("help", "try_another", "method", "code_entry"))
                     ]
+                    poll_actions = sorted(
+                        raw_polls,
+                        key=lambda item: (0 if "has_been_allowed" in item[0].lower() else 1),
+                    )
                     alt_actions = [
-                        (aid, sub_contexts.get(aid) or screen_info.get("fallback_context_data") or approve_ctx)
+                        (
+                            aid,
+                            sub_contexts.get(aid) or screen_info.get("fallback_context_data") or approve_ctx,
+                            extract_bloks_server_params(client, approve_screen, aid),
+                        )
                         for aid in screen_info["apps"]
                         if any(
                             k in aid.lower()
@@ -921,92 +1026,122 @@ class InstagramBotClient:
                         if screen_info.get("two_step_verification_context"):
                             current_payload = approve_screen
                             continue
-                        alt_app, alt_ctx = alt_actions[0]
+                        alt_app, alt_ctx, alt_params = alt_actions[0]
                         logger.info("Switching from device approval to '%s' (IG_2FA_SECRET configured)...", alt_app)
-                        current_payload = self._invoke_ap_bloks_step(client, alt_app, alt_ctx, domain=domain)
+                        current_payload = self._invoke_ap_bloks_step(
+                            client, alt_app, alt_ctx, domain=domain, extra_server_params=alt_params
+                        )
                         continue
 
-                    # Interactive prompt: approve notification on phone OR enter 2FA code / 'code'
-                    prompt_lines = list(screen_info["readable_lines"])
+                    has_alt_option = bool(screen_info.get("two_step_verification_context") or alt_actions)
+                    prompt_lines = [
+                        line for line in screen_info["readable_lines"] if "why can" not in line.lower()
+                    ]
                     header = "\n".join(prompt_lines) if prompt_lines else (
-                        f"Instagram sent a login approval notification to another device for @{self.username}."
+                        f"Instagram requires login approval from your phone/trusted device for @{self.username}."
                     )
-                    prompt_text = (
-                        f"{header}\n\n"
-                        "• Option 1: Open Instagram on your phone, tap 'Yes / This was me', "
-                        "then click OK (leave blank or type OK).\n"
-                        "• Option 2: Type 'code' or paste your 6-digit 2FA code (e.g. 123456) "
-                        "to try another verification method."
-                    )
+                    if has_alt_option:
+                        prompt_text = (
+                            f"{header}\n\n"
+                            "• Option 1: Open Instagram on your phone, tap 'Yes / This was me', "
+                            "then leave blank (or type OK) and click OK.\n"
+                            "• Option 2: Type 'code' or paste your 6-digit 2FA code (e.g. 123456) "
+                            "to switch to code verification."
+                        )
+                    else:
+                        prompt_text = (
+                            f"{header}\n\n"
+                            "(Instagram only offered phone-notification approval on this screen — no 6-digit code box.)\n\n"
+                            "1. Open the Instagram app on your phone (logged into @"
+                            f"{self.username}).\n"
+                            "2. Tap 'Yes / This was me' on the login approval notification.\n"
+                            "3. Leave this box EMPTY (or type OK) and click OK to finish login."
+                        )
 
-                    for wait_round in range(3):
+                    for wait_round in range(4):
                         choice = resolve_code(
                             "APPROVE",
                             prompt_text
                             if wait_round == 0
-                            else "Approval not detected yet. Approve on your phone and click OK, or type a 6-digit code / Cancel:",
+                            else (
+                                "Approval not confirmed yet. Tap 'Yes / This was me' in the Instagram app "
+                                "on your phone, then click OK again (or Cancel to abort):"
+                            ),
                             False,
                         )
                         choice_low = choice.strip().lower()
-                        if choice_low in ("", "ok", "yes", "approved", "done"):
-                            # Poll discovered async action(s) + entrypoint to pick up phone approval
-                            for _poll_i in range(3):
-                                for poll_app, poll_ctx in poll_actions:
+                        if choice_low in ("", "ok", "yes", "approved", "done") or not has_alt_option:
+                            if choice_low not in ("", "ok", "yes", "approved", "done") and not has_alt_option:
+                                logger.info(
+                                    "Instagram did not offer code entry on approve_from_another_device; "
+                                    "checking phone approval status instead."
+                                )
+                            # Poll has_been_allowed.async + approve_from_another_device_async + entrypoint
+                            advanced_payload: dict[str, Any] | None = None
+                            for _poll_i in range(4):
+                                for poll_app, poll_ctx, poll_params in poll_actions:
                                     try:
                                         poll_res = self._invoke_ap_bloks_step(
-                                            client, poll_app, poll_ctx, domain=domain
+                                            client,
+                                            poll_app,
+                                            poll_ctx,
+                                            domain=domain,
+                                            extra_server_params=poll_params,
                                         )
                                         if client.bloks_apply_login_response(poll_res):
                                             return {"logged_in": True, "reason": "", "result": poll_res}
-                                        if client.bloks_extract_context_data(poll_res, ap_code):
-                                            current_payload = poll_res
+                                        p_info = extract_bloks_screen_info(client, poll_res)
+                                        if p_info["apps"] or p_info["readable_lines"]:
+                                            logger.info(
+                                                "Approval poll [%s]: apps=%s | text=%s",
+                                                poll_app.rsplit(".", 1)[-1],
+                                                p_info["apps"],
+                                                " | ".join(p_info["readable_lines"]),
+                                            )
+                                        if (
+                                            client.bloks_extract_context_data(poll_res, ap_code)
+                                            or p_info.get("two_step_verification_context")
+                                        ):
+                                            advanced_payload = poll_res
                                             break
                                     except Exception as exc:  # noqa: BLE001
                                         logger.debug("Approval poll %s raised: %s", poll_app, exc)
+                                if advanced_payload is not None:
+                                    break
                                 try:
                                     recheck = client.bloks_ap_two_step_verification_entrypoint(
                                         entry_context, domain=domain
                                     )
                                     if client.bloks_apply_login_response(recheck):
                                         return {"logged_in": True, "reason": "", "result": recheck}
-                                    if client.bloks_extract_context_data(recheck, ap_code):
-                                        current_payload = recheck
+                                    r_info = extract_bloks_screen_info(client, recheck)
+                                    if (
+                                        client.bloks_extract_context_data(recheck, ap_code)
+                                        or r_info.get("two_step_verification_context")
+                                    ):
+                                        advanced_payload = recheck
                                         break
                                 except Exception as exc:  # noqa: BLE001
                                     logger.debug("Entrypoint approval recheck raised: %s", exc)
                                 time.sleep(2.0)
-                            if current_payload is not approve_screen and client.bloks_extract_context_data(current_payload, ap_code):
+                            if advanced_payload is not None:
+                                current_payload = advanced_payload
                                 break
                             continue
 
-                        # User chose 'code' / 'try' or typed a 6-digit 2FA code directly
+                        # User chose 'code' / 'try' or typed a 6-digit 2FA code directly when alt option exists
                         if choice_low not in ("code", "try", "other", "another"):
                             pending_code = choice.strip()
                         if screen_info.get("two_step_verification_context"):
                             current_payload = approve_screen
                             break
                         if alt_actions:
-                            alt_app, alt_ctx = alt_actions[0]
+                            alt_app, alt_ctx, alt_params = alt_actions[0]
                             logger.info("Navigating to alternative 2SV Bloks screen: %s", alt_app)
                             current_payload = self._invoke_ap_bloks_step(
-                                client, alt_app, alt_ctx, domain=domain
+                                client, alt_app, alt_ctx, domain=domain, extra_server_params=alt_params
                             )
                             break
-                        # Try opening approve_from_another_device_help to see if it offers method switching
-                        if ap_approve_help in info["apps"]:
-                            help_ctx = (
-                                (info.get("app_contexts") or {}).get(ap_approve_help)
-                                or approve_ctx
-                            )
-                            current_payload = self._invoke_ap_bloks_step(
-                                client, ap_approve_help, help_ctx, domain=domain
-                            )
-                            break
-                        raise InstagramBotError(
-                            "Instagram only offered 'Approve from another device' on this screen "
-                            "without a code-entry button. Approve the login notification on your phone, "
-                            "or use 'Login with SessionID' in the Desktop GUI."
-                        )
                     else:
                         raise InstagramBotError(
                             "Login approval from another device was not confirmed by Instagram. "
