@@ -2101,7 +2101,7 @@ class BotDesktopWindow:
                     prompt_msg,
                     parent=self.root,
                 )
-                result_holder.append((code or "").strip())
+                result_holder.append("__CANCEL__" if code is None else code.strip())
                 done.set()
 
             self.root.after(0, _ask_on_main)

@@ -237,8 +237,12 @@ def _safe_expose(orig_fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 def _interactive_terminal_code_prompt(kind: str, prompt_message: str) -> str:
     """Default stdin prompt used by CLI --login-only."""
     print(f"\n[Instagram {kind}] {prompt_message}")
+    if kind == "APPROVE":
+        return input("Press Enter after approving on your phone, or enter 2FA code ('cancel' to abort): ").strip()
     while True:
-        code = input("Enter verification code: ").strip()
+        code = input("Enter verification code ('cancel' to abort): ").strip()
+        if code.lower() == "cancel":
+            return "__CANCEL__"
         if code:
             return code
         print("Verification code cannot be empty. Please try again.")
@@ -298,6 +302,7 @@ def parse_verification_input(raw_value: str) -> tuple[str | None, str]:
 
 _BLOKS_APP_RE = re.compile(r"(?<![_a-zA-Z0-9])com\.bloks\.[_a-zA-Z0-9.]+")
 _TSV_CONTEXT_RE = re.compile(r'"two_step_verification_context"\s*(?:,|:\s*)"([^"]+)"')
+_CTX_DATA_RE = re.compile(r'"context_data"\s*(?:,|:\s*)"([^"]+)"')
 
 
 def _is_human_bloks_text(s: str) -> bool:
@@ -307,13 +312,21 @@ def _is_human_bloks_text(s: str) -> bool:
     lower = stripped.lower()
     if lower.startswith(("(", "{", "[", "http://", "https://", "com.bloks.", "bk.", "ig.", "caa_")):
         return False
-    if " " not in stripped and ("_" in stripped or "." in stripped or "/" in stripped):
+    if any(ch in stripped for ch in ("(", ")", "{", "}", "\\", '"')):
         return False
+    if " " not in stripped:
+        # Reject Bloks node hashes/IDs like 'hgluh1pno' or '1hdh6di004' and snake_case keys
+        if "_" in stripped or "." in stripped or "/" in stripped:
+            return False
+        if any(ch.isdigit() for ch in stripped):
+            return False
+        if len(stripped) < 5:
+            return False
     return any(ch.isalpha() for ch in stripped)
 
 
 def extract_bloks_screen_info(client: Any, payload: Any) -> dict[str, Any]:
-    """Extract Bloks two-step context, screen names, methods, and readable prompts."""
+    """Extract Bloks two-step context, screen names, per-app context_data, methods, and readable prompts."""
     strings: list[str] = []
     if callable(getattr(client, "_bloks_collect_strings", None)):
         try:
@@ -333,12 +346,17 @@ def extract_bloks_screen_info(client: Any, payload: Any) -> dict[str, Any]:
     readable_lines: list[str] = []
     seen_lines: set[str] = set()
     methods: list[str] = []
+    fallback_context_data = ""
 
     for text in strings:
         if not tsv_context and "two_step_verification_context" in text:
             m = _TSV_CONTEXT_RE.search(text)
             if m:
                 tsv_context = m.group(1).strip()
+        if not fallback_context_data and "context_data" in text:
+            cm = _CTX_DATA_RE.search(text)
+            if cm:
+                fallback_context_data = cm.group(1).strip()
         for app_id in _BLOKS_APP_RE.findall(text):
             if app_id not in seen_apps:
                 seen_apps.add(app_id)
@@ -346,6 +364,17 @@ def extract_bloks_screen_info(client: Any, payload: Any) -> dict[str, Any]:
         if _is_human_bloks_text(text) and text.strip() not in seen_lines:
             seen_lines.add(text.strip())
             readable_lines.append(text.strip())
+
+    app_contexts: dict[str, str] = {}
+    extract_ctx_fn = getattr(client, "bloks_extract_context_data", None)
+    if callable(extract_ctx_fn):
+        for app_id in apps:
+            try:
+                ctx_val = str(extract_ctx_fn(payload, app_id) or "").strip()
+            except Exception:  # noqa: BLE001
+                ctx_val = ""
+            if ctx_val:
+                app_contexts[app_id] = ctx_val
 
     joined_lower = " ".join(readable_lines + apps).lower()
     for method in ("totp", "sms", "whatsapp", "email", "backup_codes"):
@@ -356,7 +385,9 @@ def extract_bloks_screen_info(client: Any, payload: Any) -> dict[str, Any]:
 
     return {
         "two_step_verification_context": tsv_context,
-        "apps": apps[:10],
+        "apps": apps[:15],
+        "app_contexts": app_contexts,
+        "fallback_context_data": fallback_context_data,
         "readable_lines": readable_lines[:8],
         "methods": methods,
     }
@@ -391,7 +422,7 @@ class SessionStore:
     def load_into(self, client: Client) -> None:
         if not self.exists():
             raise SessionNotInitializedError(
-                f"Session file '{self.path}' not found. Run '--login-only' or log in via the Web UI."
+                f"Session file '{self.path}' not found. Run '--login-only' or log in via the Desktop GUI."
             )
         client.load_settings(self.path)
 
@@ -647,19 +678,63 @@ class InstagramBotClient:
             clean_digits = re.sub(r"\D+", "", code)
             code = clean_digits or code
         elif challenge == "totp":
-            client.bloks_two_step_verification_enter_totp_code(context)
+            try:
+                client.bloks_two_step_verification_enter_totp_code(context)
+            except Exception as exc:  # noqa: BLE001 - optional UI screen before verify_code
+                logger.debug("Optional enter_totp_code screen skipped: %s", exc)
 
         verify_result = client.bloks_two_step_verification_verify_code(
             context, code, challenge=challenge
         )
         return bool(client.bloks_apply_login_response(verify_result))
 
+    @staticmethod
+    def _invoke_ap_bloks_step(
+        client: Client,
+        app_id: str,
+        context_data: str,
+        domain: str | None = None,
+    ) -> dict[str, Any]:
+        """Invoke a generic com.bloks.www.ap.two_step_verification.* app or async action."""
+        if "async" in app_id:
+            params = {
+                "client_input_params": {
+                    "auth_secure_device_id": "",
+                    "aac": getattr(client, "caa_aac", ""),
+                    "accounts_list": [],
+                    "has_whatsapp_installed": 0,
+                    "family_device_id": client.phone_id,
+                    "device_id": client.android_device_id,
+                    "machine_id": client.mid,
+                },
+                "server_params": {
+                    "context_data": context_data,
+                    "INTERNAL__latency_qpl_marker_id": 36707139,
+                    "INTERNAL__latency_qpl_instance_id": int(time.time() * 1000),
+                    "device_id": client.uuid,
+                },
+            }
+            return client.bloks_async_action(app_id, params, domain=domain, login=True)
+
+        screen_slug = app_id.rsplit(".", 1)[-1]
+        params = {
+            "client_input_params": {"aac": getattr(client, "caa_aac", "")},
+            "server_params": {
+                "context_data": context_data,
+                "show_close_button": 0,
+                "device_id": client.uuid,
+                "INTERNAL_INFRA_screen_id": screen_slug,
+                "is_dismissable": 1,
+            },
+        }
+        return client.bloks_app(app_id, params, domain=domain, login=True)
+
     def _install_interactive_2fa_hooks(
         self,
         client: Client,
         resolve_code: Callable[[str, str, bool], str],
     ) -> None:
-        """Enhance real instagrapi.Client Bloks CAA 2FA resolution to prompt interactively and avoid losing context."""
+        """Enhance real instagrapi.Client Bloks CAA 2FA resolution with full interactive 2SV support."""
         if not hasattr(type(client), "bloks_caa_resolve_two_step_verification"):
             return
 
@@ -675,39 +750,32 @@ class InstagramBotClient:
 
         client._extract_two_step_verification_context = _wrapped_extract_ctx  # type: ignore[method-assign]
 
-        def _interactive_caa_resolve(
-            send_result: dict[str, Any],
-            verification_code: str = "",
-            domain: str | None = None,
+        def _submit_ap_code_entry(
+            code_context: str,
+            pending_code: str,
+            domain: str | None,
         ) -> dict[str, Any]:
-            ap_entry = "com.bloks.www.ap.two_step_verification.entrypoint_async"
-            ap_code = "com.bloks.www.ap.two_step_verification.code_entry"
             ap_submit = "com.bloks.www.ap.two_step_verification.code_entry_async"
-
-            entry_context = client.bloks_extract_context_data(send_result, ap_entry)
-            if not entry_context:
-                return {"logged_in": False, "reason": "missing entrypoint context_data"}
-
-            entry_result = client.bloks_ap_two_step_verification_entrypoint(
-                entry_context, domain=domain
+            code_result = client.bloks_ap_two_step_verification_code_entry(
+                code_context, domain=domain
             )
-            if client.bloks_apply_login_response(entry_result):
-                return {"logged_in": True, "reason": "", "result": entry_result}
+            submit_context = client.bloks_extract_context_data(code_result, ap_submit)
+            if not submit_context:
+                return {"logged_in": False, "reason": "missing code_entry_async context_data", "result": code_result}
 
-            code_context = client.bloks_extract_context_data(entry_result, ap_code)
-            if code_context:
-                code_result = client.bloks_ap_two_step_verification_code_entry(
-                    code_context, domain=domain
-                )
-                submit_context = client.bloks_extract_context_data(code_result, ap_submit)
-                if not submit_context:
-                    return {"logged_in": False, "reason": "missing code_entry_async context_data"}
-
-                screen_info = extract_bloks_screen_info(client, code_result)
-                hint = "\n".join(screen_info["readable_lines"]) if screen_info["readable_lines"] else (
-                    f"Enter the verification code sent to @{self.username} (or 2FA code):"
-                )
-                raw_code = verification_code or resolve_code("2FA", hint, True)
+            screen_info = extract_bloks_screen_info(client, code_result)
+            base_hint = (
+                "\n".join(screen_info["readable_lines"])
+                if screen_info["readable_lines"]
+                else f"Enter the verification / 2FA code for @{self.username}:"
+            )
+            last_res: dict[str, Any] = code_result
+            for attempt in range(2):
+                if attempt == 0 and pending_code:
+                    raw_code = pending_code
+                else:
+                    msg = base_hint if attempt == 0 else "Code was rejected. Enter a fresh verification / 2FA code:"
+                    raw_code = resolve_code("2FA", msg, attempt == 0)
                 _, clean_code = parse_verification_input(raw_code)
                 try:
                     submit_result = client.bloks_ap_two_step_verification_submit_code(
@@ -716,64 +784,262 @@ class InstagramBotClient:
                 except ChallengeError:
                     raise
                 except ClientError as exc:
+                    if attempt == 0:
+                        logger.warning("2SV code submission attempt 1 failed: %s", exc)
+                        continue
                     raise ChallengeError(
                         f"CAA profile-code submission failed: {exc}",
                         response=getattr(exc, "response", None),
                     ) from exc
-                return {
-                    "logged_in": bool(client.bloks_apply_login_response(submit_result)),
-                    "reason": "",
-                    "result": submit_result,
-                }
+                last_res = submit_result
+                if client.bloks_apply_login_response(submit_result):
+                    return {"logged_in": True, "reason": "", "result": submit_result}
+                logger.warning("2SV code attempt %d did not return a session.", attempt + 1)
+            return {"logged_in": False, "reason": "2SV code rejected", "result": last_res}
 
-            # Fallback inspection when Instagram did not return AP_2SV_CODE_ENTRY directly
-            info = extract_bloks_screen_info(client, entry_result)
-            client._captured_2sv_info = info  # type: ignore[attr-defined]
-            if info["readable_lines"] or info["apps"]:
-                logger.info(
-                    "Bloks 2SV screen for @%s: apps=%s | text=%s",
-                    self.username,
-                    info["apps"],
-                    " | ".join(info["readable_lines"]),
-                )
+        def _interactive_caa_resolve(
+            send_result: dict[str, Any],
+            verification_code: str = "",
+            domain: str | None = None,
+        ) -> dict[str, Any]:
+            ap_entry = "com.bloks.www.ap.two_step_verification.entrypoint_async"
+            ap_code = "com.bloks.www.ap.two_step_verification.code_entry"
+            ap_approve = "com.bloks.www.ap.two_step_verification.approve_from_another_device"
+            ap_approve_help = "com.bloks.www.ap.two_step_verification.approve_from_another_device_help"
 
-            tsv_ctx = info.get("two_step_verification_context") or ""
-            if tsv_ctx:
-                methods_hint = ", ".join(info["methods"]) or "totp, sms, backup"
-                prompt_msg = (
-                    "\n".join(info["readable_lines"])
-                    if info["readable_lines"]
-                    else f"Two-factor authentication required for @{self.username}."
-                )
-                prompt_msg += (
-                    f"\n\nEnter 6-digit code (available: {methods_hint}; "
-                    "optional prefix e.g. sms:123456 or backup:12345678):"
-                )
-                raw_code = verification_code or resolve_code("2FA", prompt_msg, True)
-                logged = self._complete_bloks_two_step_inplace(
-                    client, tsv_ctx, raw_code, payload_hint=entry_result
-                )
-                return {
-                    "logged_in": logged,
-                    "reason": "" if logged else "Bloks two-factor verification rejected",
-                    "result": entry_result,
-                }
+            entry_context = client.bloks_extract_context_data(send_result, ap_entry)
+            if not entry_context:
+                return {"logged_in": False, "reason": "missing entrypoint context_data"}
 
-            # Check if client already handles challenge_code_or_raised? Fallback to informative reason
-            hint_detail = (
-                " | ".join(info["readable_lines"])
-                if info["readable_lines"]
-                else ", ".join(info["apps"])
+            current_payload = client.bloks_ap_two_step_verification_entrypoint(
+                entry_context, domain=domain
             )
-            return {
-                "logged_in": False,
-                "reason": (
-                    f"missing code_entry context_data ({hint_detail})"
-                    if hint_detail
-                    else "missing code_entry context_data"
-                ),
-                "result": entry_result,
-            }
+            pending_code = verification_code.strip()
+
+            for step in range(6):
+                if client.bloks_apply_login_response(current_payload):
+                    return {"logged_in": True, "reason": "", "result": current_payload}
+
+                # 1) Direct code entry screen
+                code_context = client.bloks_extract_context_data(current_payload, ap_code)
+                if code_context:
+                    return _submit_ap_code_entry(code_context, pending_code, domain)
+
+                info = extract_bloks_screen_info(client, current_payload)
+                client._captured_2sv_info = info  # type: ignore[attr-defined]
+                if info["readable_lines"] or info["apps"]:
+                    logger.info(
+                        "Bloks 2SV step %d for @%s: apps=%s | text=%s",
+                        step + 1,
+                        self.username,
+                        info["apps"],
+                        " | ".join(info["readable_lines"]),
+                    )
+
+                # 2) Direct two_step_verification_context (TOTP / SMS / WhatsApp / Backup)
+                tsv_ctx = info.get("two_step_verification_context") or ""
+                if tsv_ctx:
+                    methods_hint = ", ".join(info["methods"]) or "totp, sms, backup"
+                    base_msg = (
+                        "\n".join(info["readable_lines"])
+                        if info["readable_lines"]
+                        else f"Two-factor authentication required for @{self.username}."
+                    )
+                    base_msg += (
+                        f"\n\nEnter 6-digit code (available: {methods_hint}; "
+                        "optional prefix e.g. sms:123456 or backup:12345678):"
+                    )
+                    for attempt in range(2):
+                        raw_code = (
+                            pending_code
+                            if (attempt == 0 and pending_code)
+                            else resolve_code(
+                                "2FA",
+                                base_msg if attempt == 0 else "Previous 2FA code rejected. Enter a fresh code:",
+                                attempt == 0,
+                            )
+                        )
+                        try:
+                            if self._complete_bloks_two_step_inplace(
+                                client, tsv_ctx, raw_code, payload_hint=current_payload
+                            ):
+                                return {"logged_in": True, "reason": "", "result": current_payload}
+                        except Exception as exc:
+                            logger.warning("Bloks 2FA attempt %d failed: %s", attempt + 1, exc)
+                            if attempt == 1:
+                                raise InstagramBotError(f"Bloks 2FA verification failed: {exc}") from exc
+                    raise InstagramBotError("Bloks two-factor verification did not return a session.")
+
+                # 3) Approve from another device (trusted phone notification + 'Try another way')
+                if ap_approve in info["apps"]:
+                    app_contexts = info.get("app_contexts") or {}
+                    approve_ctx = (
+                        app_contexts.get(ap_approve)
+                        or info.get("fallback_context_data")
+                        or entry_context
+                    )
+                    approve_screen: dict[str, Any] = current_payload
+                    try:
+                        approve_screen = self._invoke_ap_bloks_step(
+                            client, ap_approve, approve_ctx, domain=domain
+                        )
+                        if client.bloks_apply_login_response(approve_screen):
+                            return {"logged_in": True, "reason": "", "result": approve_screen}
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Opening approve_from_another_device screen raised: %s", exc)
+
+                    screen_info = extract_bloks_screen_info(client, approve_screen)
+                    client._captured_2sv_info = screen_info  # type: ignore[attr-defined]
+                    if screen_info["readable_lines"] or screen_info["apps"]:
+                        logger.info(
+                            "Approve-device screen for @%s: apps=%s | text=%s",
+                            self.username,
+                            screen_info["apps"],
+                            " | ".join(screen_info["readable_lines"]),
+                        )
+
+                    # Discover polling actions vs 'Try another way' / code-entry alternatives
+                    sub_contexts = screen_info.get("app_contexts") or {}
+                    poll_actions = [
+                        (aid, sub_contexts.get(aid) or screen_info.get("fallback_context_data") or approve_ctx)
+                        for aid in screen_info["apps"]
+                        if aid not in (ap_entry, ap_approve, ap_approve_help)
+                        and any(k in aid.lower() for k in ("async", "poll", "check", "approve"))
+                        and not any(k in aid.lower() for k in ("help", "try_another", "method", "code_entry"))
+                    ]
+                    alt_actions = [
+                        (aid, sub_contexts.get(aid) or screen_info.get("fallback_context_data") or approve_ctx)
+                        for aid in screen_info["apps"]
+                        if any(
+                            k in aid.lower()
+                            for k in ("try_another", "method", "picker", "code_entry", "totp", "sms", "backup", "other_way")
+                        )
+                    ]
+
+                    # If IG_2FA_SECRET is set and an alternative code screen is exposed, jump straight to it
+                    if self.totp_secret and (screen_info.get("two_step_verification_context") or alt_actions):
+                        if screen_info.get("two_step_verification_context"):
+                            current_payload = approve_screen
+                            continue
+                        alt_app, alt_ctx = alt_actions[0]
+                        logger.info("Switching from device approval to '%s' (IG_2FA_SECRET configured)...", alt_app)
+                        current_payload = self._invoke_ap_bloks_step(client, alt_app, alt_ctx, domain=domain)
+                        continue
+
+                    # Interactive prompt: approve notification on phone OR enter 2FA code / 'code'
+                    prompt_lines = list(screen_info["readable_lines"])
+                    header = "\n".join(prompt_lines) if prompt_lines else (
+                        f"Instagram sent a login approval notification to another device for @{self.username}."
+                    )
+                    prompt_text = (
+                        f"{header}\n\n"
+                        "• Option 1: Open Instagram on your phone, tap 'Yes / This was me', "
+                        "then click OK (leave blank or type OK).\n"
+                        "• Option 2: Type 'code' or paste your 6-digit 2FA code (e.g. 123456) "
+                        "to try another verification method."
+                    )
+
+                    for wait_round in range(3):
+                        choice = resolve_code(
+                            "APPROVE",
+                            prompt_text
+                            if wait_round == 0
+                            else "Approval not detected yet. Approve on your phone and click OK, or type a 6-digit code / Cancel:",
+                            False,
+                        )
+                        choice_low = choice.strip().lower()
+                        if choice_low in ("", "ok", "yes", "approved", "done"):
+                            # Poll discovered async action(s) + entrypoint to pick up phone approval
+                            for _poll_i in range(3):
+                                for poll_app, poll_ctx in poll_actions:
+                                    try:
+                                        poll_res = self._invoke_ap_bloks_step(
+                                            client, poll_app, poll_ctx, domain=domain
+                                        )
+                                        if client.bloks_apply_login_response(poll_res):
+                                            return {"logged_in": True, "reason": "", "result": poll_res}
+                                        if client.bloks_extract_context_data(poll_res, ap_code):
+                                            current_payload = poll_res
+                                            break
+                                    except Exception as exc:  # noqa: BLE001
+                                        logger.debug("Approval poll %s raised: %s", poll_app, exc)
+                                try:
+                                    recheck = client.bloks_ap_two_step_verification_entrypoint(
+                                        entry_context, domain=domain
+                                    )
+                                    if client.bloks_apply_login_response(recheck):
+                                        return {"logged_in": True, "reason": "", "result": recheck}
+                                    if client.bloks_extract_context_data(recheck, ap_code):
+                                        current_payload = recheck
+                                        break
+                                except Exception as exc:  # noqa: BLE001
+                                    logger.debug("Entrypoint approval recheck raised: %s", exc)
+                                time.sleep(2.0)
+                            if current_payload is not approve_screen and client.bloks_extract_context_data(current_payload, ap_code):
+                                break
+                            continue
+
+                        # User chose 'code' / 'try' or typed a 6-digit 2FA code directly
+                        if choice_low not in ("code", "try", "other", "another"):
+                            pending_code = choice.strip()
+                        if screen_info.get("two_step_verification_context"):
+                            current_payload = approve_screen
+                            break
+                        if alt_actions:
+                            alt_app, alt_ctx = alt_actions[0]
+                            logger.info("Navigating to alternative 2SV Bloks screen: %s", alt_app)
+                            current_payload = self._invoke_ap_bloks_step(
+                                client, alt_app, alt_ctx, domain=domain
+                            )
+                            break
+                        # Try opening approve_from_another_device_help to see if it offers method switching
+                        if ap_approve_help in info["apps"]:
+                            help_ctx = (
+                                (info.get("app_contexts") or {}).get(ap_approve_help)
+                                or approve_ctx
+                            )
+                            current_payload = self._invoke_ap_bloks_step(
+                                client, ap_approve_help, help_ctx, domain=domain
+                            )
+                            break
+                        raise InstagramBotError(
+                            "Instagram only offered 'Approve from another device' on this screen "
+                            "without a code-entry button. Approve the login notification on your phone, "
+                            "or use 'Login with SessionID' in the Desktop GUI."
+                        )
+                    else:
+                        raise InstagramBotError(
+                            "Login approval from another device was not confirmed by Instagram. "
+                            "Approve the notification on your phone and retry, or use 'Login with SessionID'."
+                        )
+                    continue
+
+                # 4) Generic alternative 2SV screen (method_selection / try_another_way)
+                next_candidates = [
+                    (aid, (info.get("app_contexts") or {}).get(aid) or info.get("fallback_context_data") or "")
+                    for aid in info["apps"]
+                    if aid not in (ap_entry, ap_approve, ap_approve_help)
+                    and any(k in aid.lower() for k in ("code_entry", "method", "totp", "sms", "verify"))
+                ]
+                if next_candidates and next_candidates[0][1]:
+                    nxt_app, nxt_ctx = next_candidates[0]
+                    logger.info("Following Bloks 2SV step: %s", nxt_app)
+                    current_payload = self._invoke_ap_bloks_step(client, nxt_app, nxt_ctx, domain=domain)
+                    continue
+
+                break
+
+            info = getattr(client, "_captured_2sv_info", {}) or {}
+            hint_detail = (
+                " | ".join(info.get("readable_lines") or [])
+                or ", ".join(info.get("apps") or [])
+                or "unresolved two-step verification screen"
+            )
+            raise InstagramBotError(
+                f"Instagram Bloks two-step verification did not complete ({hint_detail}). "
+                "Approve the notification on your phone, configure a residential PROXY_URL, "
+                "or use 'Login with SessionID' in the Desktop GUI."
+            )
 
         client.bloks_caa_resolve_two_step_verification = _interactive_caa_resolve  # type: ignore[method-assign]
 
@@ -803,7 +1069,9 @@ class InstagramBotClient:
                 logger.info("Auto-generated 6-digit TOTP 2FA code from IG_2FA_SECRET.")
                 return f"totp:{generated}"
             entered = prompt_fn(kind, prompt_message).strip()
-            if not entered:
+            if entered == "__CANCEL__":
+                raise InstagramBotError("Instagram login cancelled by user.")
+            if not entered and kind != "APPROVE":
                 raise InstagramBotError("Verification / 2FA code cannot be empty.")
             return entered
 
@@ -852,7 +1120,12 @@ class InstagramBotClient:
                     if ctx:
                         logged_in = self._complete_bloks_two_step_inplace(client, ctx, raw_code)
                         if logged_in and callable(getattr(client, "login_flow", None)):
-                            client.login_flow()
+                            try:
+                                client.login_flow()
+                            except CIRCUIT_BREAKER_EXCEPTIONS:
+                                raise
+                            except Exception as flow_exc:  # noqa: BLE001
+                                logger.warning("Post-2FA login_flow warning (session still valid): %s", flow_exc)
                     else:
                         logged_in = client.login(
                             self.username, self.password, verification_code=clean_code
@@ -862,6 +1135,8 @@ class InstagramBotClient:
                 except TwoFactorRequired:
                     if attempt == 1:
                         raise
+        except InstagramBotError:
+            raise
         except Exception as exc:
             caa_outcome = getattr(exc, "caa_initial_outcome", None)
             if isinstance(caa_outcome, dict):
@@ -893,10 +1168,15 @@ class InstagramBotClient:
     def login_with_sessionid(self, session_id: str, config: dict[str, Any]) -> Path:
         """Initialize persistent session.json using an existing Instagram sessionid cookie."""
         cleaned = session_id.strip().strip('"').strip("'")
-        if "%3A" in cleaned or "%3a" in cleaned or "%" in cleaned:
+        if "%3A" in cleaned or "%3a" in cleaned:
             cleaned = unquote(cleaned)
         if not cleaned:
             raise InstagramBotError("sessionid cannot be empty.")
+        if len(cleaned) <= 30 or not re.match(r"^\d+:", cleaned):
+            raise InstagramBotError(
+                "Invalid sessionid format. Copy the full 'sessionid' cookie value from instagram.com "
+                "(it starts with your numeric Instagram user ID followed by ':' or '%3A')."
+            )
 
         store = self._session_store(config)
         client = self._create_base_client(config)

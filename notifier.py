@@ -28,7 +28,9 @@ MAX_CAPTION_LENGTH = 950
 
 _URL_CREDENTIALS_RE = re.compile(r"(://[^:\s/@]+:)([^@\s/]+)(@)")
 _TG_BOT_TOKEN_RE = re.compile(r"\b(\d{6,12}:[A-Za-z0-9_-]{20,})\b")
-_SESSION_ID_RE = re.compile(r"(sessionid[\"'\s:=]+)([^\s,;\"'}]+)", re.IGNORECASE)
+_SESSION_ID_RE = re.compile(
+    r"(sessionid[\"' ]*[:=][\"' ]*)([0-9A-Za-z%:_.-]{8,})", re.IGNORECASE
+)
 
 
 def _resolve_timezone(timezone_name: str) -> Any:
