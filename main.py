@@ -238,6 +238,7 @@ def build_instagram_client_from_env(notifier: TelegramNotifier) -> InstagramBotC
         password=os.getenv("IG_PASSWORD"),
         proxy_url=os.getenv("PROXY_URL"),
         notifier=notifier,
+        totp_secret=os.getenv("IG_2FA_SECRET"),
     )
 
 

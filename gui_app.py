@@ -345,6 +345,7 @@ class DesktopBotController:
         return {
             "ig_username": os.getenv("IG_USERNAME", ""),
             "ig_password_set": bool(os.getenv("IG_PASSWORD", "")),
+            "ig_totp_set": bool(os.getenv("IG_2FA_SECRET", "")),
             "proxy_url_masked": _mask_proxy_url(os.getenv("PROXY_URL", "")),
             "proxy_url_set": bool(os.getenv("PROXY_URL", "")),
             "telegram_bot_token_set": bool(os.getenv("TELEGRAM_BOT_TOKEN", "")),
@@ -359,6 +360,11 @@ class DesktopBotController:
             set_key(env_file, "IG_USERNAME", str(payload["ig_username"]).strip())
         if payload.get("ig_password"):
             set_key(env_file, "IG_PASSWORD", str(payload["ig_password"]))
+        if payload.get("clear_ig_2fa_secret"):
+            set_key(env_file, "IG_2FA_SECRET", "")
+            os.environ["IG_2FA_SECRET"] = ""
+        elif payload.get("ig_2fa_secret"):
+            set_key(env_file, "IG_2FA_SECRET", str(payload["ig_2fa_secret"]).strip())
         if payload.get("clear_proxy_url"):
             set_key(env_file, "PROXY_URL", "")
             os.environ["PROXY_URL"] = ""
@@ -1347,6 +1353,7 @@ class BotDesktopWindow:
 
         self.var_env_user = tk.StringVar()
         self.var_env_pass = tk.StringVar()
+        self.var_env_2fa_secret = tk.StringVar()
         self.var_env_proxy = tk.StringVar()
         self.var_env_tg_token = tk.StringVar()
         self.var_env_tg_chat = tk.StringVar()
@@ -1357,9 +1364,10 @@ class BotDesktopWindow:
         self._add_labeled_entry(eg, 0, 2, "PROXY_URL (http:// or socks5://)", self.var_env_proxy, width=32)
         self._add_labeled_entry(eg, 1, 0, "TELEGRAM_ADMIN_CHAT_ID", self.var_env_tg_chat, width=28)
         self._add_labeled_entry(eg, 1, 1, "TELEGRAM_BOT_TOKEN (blank = keep)", self.var_env_tg_token, width=28, show="*")
+        self._add_labeled_entry(eg, 1, 2, "IG_2FA_SECRET (optional TOTP key)", self.var_env_2fa_secret, width=28, show="*")
 
         env_actions = tk.Frame(eg, bg=BG_SURFACE)
-        env_actions.grid(row=1, column=2, sticky="sew", pady=(14, 0))
+        env_actions.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         tk.Checkbutton(
             env_actions,
             text="Clear PROXY_URL",
@@ -1585,6 +1593,7 @@ class BotDesktopWindow:
         self.var_env_tg_chat.set(env.get("telegram_admin_chat_id", ""))
         self.var_env_proxy.set("")
         self.var_env_pass.set("")
+        self.var_env_2fa_secret.set("")
         self.var_env_tg_token.set("")
         self.var_env_clear_proxy.set(False)
 
@@ -1944,6 +1953,7 @@ class BotDesktopWindow:
                 {
                     "ig_username": self.var_env_user.get(),
                     "ig_password": self.var_env_pass.get(),
+                    "ig_2fa_secret": self.var_env_2fa_secret.get(),
                     "proxy_url": self.var_env_proxy.get(),
                     "clear_proxy_url": bool(self.var_env_clear_proxy.get()),
                     "telegram_bot_token": self.var_env_tg_token.get(),
