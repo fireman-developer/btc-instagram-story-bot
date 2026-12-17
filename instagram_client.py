@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from instagrapi import Client
 from instagrapi.exceptions import (
@@ -531,6 +532,22 @@ class InstagramBotClient:
             if not code:
                 raise InstagramBotError("2FA verification code cannot be empty.")
             logged_in = client.login(self.username, self.password, verification_code=code)
+        except Exception as exc:
+            caa_outcome = getattr(exc, "caa_initial_outcome", None)
+            if isinstance(caa_outcome, dict):
+                two_step_reason = str(
+                    (caa_outcome.get("two_step") or {}).get("reason")
+                    or caa_outcome.get("reason")
+                    or ""
+                )
+                raise InstagramBotError(
+                    "Instagram CAA login stopped at an interactive two-step verification / "
+                    f"checkpoint screen ({two_step_reason or type(exc).__name__}), and legacy login "
+                    "is rejected by Instagram. Approve the login notification / use a residential "
+                    "PROXY_URL, or use 'Login with SessionID' in the Desktop GUI using your browser "
+                    "sessionid cookie."
+                ) from exc
+            raise
 
         if not logged_in:
             raise InstagramBotError("Instagram login returned False without raising an exception.")
@@ -541,7 +558,9 @@ class InstagramBotClient:
 
     def login_with_sessionid(self, session_id: str, config: dict[str, Any]) -> Path:
         """Initialize persistent session.json using an existing Instagram sessionid cookie."""
-        cleaned = session_id.strip()
+        cleaned = session_id.strip().strip('"').strip("'")
+        if "%3A" in cleaned or "%3a" in cleaned or "%" in cleaned:
+            cleaned = unquote(cleaned)
         if not cleaned:
             raise InstagramBotError("sessionid cannot be empty.")
 
