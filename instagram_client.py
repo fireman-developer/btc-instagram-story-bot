@@ -41,7 +41,7 @@ CIRCUIT_BREAKER_EXCEPTIONS = (
 class DeviceProfile:
     """Modern Android hardware fingerprint (Samsung Galaxy S24 Ultra, Android 14 / API 34)."""
 
-    app_version: str = "357.1.0.52.100"
+    app_version: str = "449.0.0.52.84"
     android_version: int = 34
     android_release: str = "14"
     dpi: str = "450dpi"
@@ -50,7 +50,8 @@ class DeviceProfile:
     device: str = "e3q"
     model: str = "SM-S928B"
     cpu: str = "qcom"
-    version_code: str = "663675215"
+    version_code: str = "1079242191"
+    bloks_versioning_id: str = "799db3e387d7a21a19c72918b8698b6cd28a1516ade363792c100ed45a0f9f0b"
 
     def to_device_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +65,7 @@ class DeviceProfile:
             "model": self.model,
             "cpu": self.cpu,
             "version_code": self.version_code,
+            "bloks_versioning_id": self.bloks_versioning_id,
         }
 
     def build_user_agent(self, app_version: str | None = None, version_code: str | None = None) -> str:
@@ -323,19 +325,42 @@ class InstagramBotClient:
         logger.info("Dedicated proxy attached to Instagram client.")
 
     def _apply_device_fingerprint(self, client: Client) -> None:
-        """Apply SM-S928B hardware profile while keeping newer instagrapi app_version/bloks sync."""
+        """Apply SM-S928B hardware profile while keeping newest instagrapi app_version/bloks sync."""
         profile = self.device_profile.to_device_dict()
+
+        candidates: list[tuple[str, str, str]] = []
         existing = getattr(client, "device_settings", None)
-        if isinstance(existing, dict):
-            existing_ver = str(existing.get("app_version") or "")
-            existing_code = str(existing.get("version_code") or "")
-            if (
-                existing_ver
-                and existing_code
-                and _parse_version_tuple(existing_ver) > _parse_version_tuple(profile["app_version"])
-            ):
-                profile["app_version"] = existing_ver
-                profile["version_code"] = existing_code
+        if isinstance(existing, dict) and existing.get("app_version") and existing.get("version_code"):
+            candidates.append(
+                (
+                    str(existing["app_version"]),
+                    str(existing["version_code"]),
+                    str(existing.get("bloks_versioning_id") or ""),
+                )
+            )
+        try:
+            import instagrapi.config as ig_cfg
+
+            def_ver = str(getattr(ig_cfg, "DEFAULT_APP_VERSION", "") or "")
+            app_settings = getattr(ig_cfg, "APP_SETTINGS", {}) or {}
+            def_entry = app_settings.get(def_ver, {}) if isinstance(app_settings, dict) else {}
+            if def_ver and def_entry.get("version_code"):
+                candidates.append(
+                    (
+                        def_ver,
+                        str(def_entry["version_code"]),
+                        str(def_entry.get("bloks_versioning_id") or ""),
+                    )
+                )
+        except ImportError as exc:
+            logger.debug("instagrapi.config unavailable while resolving app version: %s", exc)
+
+        for cand_ver, cand_code, cand_bloks in candidates:
+            if _parse_version_tuple(cand_ver) > _parse_version_tuple(profile["app_version"]):
+                profile["app_version"] = cand_ver
+                profile["version_code"] = cand_code
+                if cand_bloks:
+                    profile["bloks_versioning_id"] = cand_bloks
 
         user_agent = self.device_profile.build_user_agent(
             app_version=profile["app_version"],
