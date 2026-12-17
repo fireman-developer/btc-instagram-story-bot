@@ -360,6 +360,14 @@ class DesktopBotController:
         logger.info("Imported font file -> %s", rel)
         return rel
 
+    def fetch_live_sample_prices(
+        self, price_cfg: dict[str, Any] | None = None, price_mode: str = "both"
+    ) -> tuple[str | None, str | None]:
+        """Fetch formatted live USD/IRT prices for the interactive Story layout preview."""
+        cfg_price = price_cfg or self.orchestrator.config["price"]
+        result = self.orchestrator.price_fetcher.fetch_prices(cfg_price, price_mode=price_mode)
+        return result.formatted_usd, result.formatted_irt
+
     def trigger_test_render(self) -> dict[str, Any]:
         cfg = normalize_config_paths(load_config(self.config_path))
         self.orchestrator.config = cfg
@@ -432,6 +440,14 @@ class BotDesktopWindow:
         self._selected_layer = "usd_price"
         self._tpl_photo: ImageTk.PhotoImage | None = None
         self._preview_photo: ImageTk.PhotoImage | None = None
+        self._base_tpl_rgba: Image.Image | None = None
+        self._canvas_boxes: dict[str, tuple[float, float, float, float]] = {}
+        self._sample_usd = "$98,450"
+        self._sample_irt = "120,500,000 تومان"
+        self._render_after_id: str | None = None
+        self._drag_dx = 0.0
+        self._drag_dy = 0.0
+        self._populating_fields = False
         self._canvas_scale = 1.0
         self._canvas_size = (360, 480)
         self._dragging_canvas = False
@@ -911,13 +927,13 @@ class BotDesktopWindow:
             cursor="crosshair",
         )
         self.layout_canvas.pack(padx=12, pady=4)
-        self.layout_canvas.bind("<Button-1>", self._on_canvas_click_or_drag)
-        self.layout_canvas.bind("<B1-Motion>", self._on_canvas_click_or_drag)
+        self.layout_canvas.bind("<Button-1>", self._on_canvas_press)
+        self.layout_canvas.bind("<B1-Motion>", self._on_canvas_drag)
         self.layout_canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
 
         tk.Label(
             canvas_card,
-            text="Click or drag on the template to position (left_x, center_y).",
+            text="Click a rendered overlay to select it, or drag to position (left_x, center_y) live.",
             bg=BG_SURFACE,
             fg=TEXT_MUTED,
             font=FONT_SMALL,
@@ -929,7 +945,10 @@ class BotDesktopWindow:
             file_btns, "Import Template...", self._on_import_template, variant="secondary"
         ).pack(side="left", padx=(0, 6))
         self._make_button(
-            file_btns, "Import Font (.ttf/.otf)...", self._on_import_font, variant="secondary"
+            file_btns, "Import Font...", self._on_import_font, variant="secondary"
+        ).pack(side="left", padx=(0, 6))
+        self._make_button(
+            file_btns, "Live Prices", self._on_fetch_live_prices, variant="secondary"
         ).pack(side="left")
 
         # Right: Scrollable / Structured Layout Controls
@@ -960,6 +979,14 @@ class BotDesktopWindow:
         c_en = self._add_labeled_combo(gen_grid, 1, 1, "Default EN Font", self.var_en_font_global, fonts, width=26)
         c_fa = self._add_labeled_combo(gen_grid, 1, 2, "Default FA Font", self.var_fa_font_global, fonts, width=26)
         self._font_combos.extend([c_en, c_fa])
+
+        for var in (
+            self.var_price_mode,
+            self.var_aspect_ratio,
+            self.var_en_font_global,
+            self.var_fa_font_global,
+        ):
+            var.trace_add("write", lambda *_a: self._schedule_canvas_render(40))
 
         # 3 Layer Cards side by side
         layers_row = tk.Frame(right_col, bg=BG_CANVAS)
@@ -1042,7 +1069,9 @@ class BotDesktopWindow:
             ent.configure(textvariable=v[vkey])
             ent.grid(row=row, column=1, sticky="ew", pady=3)
             if vkey in ("left_x", "center_y"):
-                v[vkey].trace_add("write", lambda *_a: self._redraw_canvas_markers())
+                v[vkey].trace_add("write", lambda *_a: self._on_coord_var_changed())
+            else:
+                v[vkey].trace_add("write", lambda *_a: self._schedule_canvas_render(50))
             row += 1
 
         # Color + native Windows Color Picker
@@ -1062,6 +1091,7 @@ class BotDesktopWindow:
             padx=8,
             pady=2,
         ).pack(side="right", padx=(4, 0))
+        v["color"].trace_add("write", lambda *_a: self._schedule_canvas_render(50))
         row += 1
 
         fonts = [""] + self.controller.list_available_fonts()
@@ -1074,9 +1104,11 @@ class BotDesktopWindow:
             )
             cmb.grid(row=row, column=1, sticky="ew", pady=3)
             self._font_combos.append(cmb)
+            v[vkey].trace_add("write", lambda *_a: self._schedule_canvas_render(40))
             row += 1
 
         if key == "datetime_text":
+            v["enabled"].trace_add("write", lambda *_a: self._schedule_canvas_render(30))
             for lbl, vkey in (
                 ("format", "format"),
                 ("time_format", "time_format"),
@@ -1088,6 +1120,7 @@ class BotDesktopWindow:
                 ent = self._make_entry(body, width=16)
                 ent.configure(textvariable=v[vkey])
                 ent.grid(row=row, column=1, sticky="ew", pady=3)
+                v[vkey].trace_add("write", lambda *_a: self._schedule_canvas_render(60))
                 row += 1
         else:
             for lbl, vkey in (("prefix", "prefix"), ("suffix", "suffix")):
@@ -1097,7 +1130,11 @@ class BotDesktopWindow:
                 ent = self._make_entry(body, width=16)
                 ent.configure(textvariable=v[vkey])
                 ent.grid(row=row, column=1, sticky="ew", pady=3)
+                v[vkey].trace_add("write", lambda *_a: self._schedule_canvas_render(60))
                 row += 1
+
+        v["persian_digits"].trace_add("write", lambda *_a: self._schedule_canvas_render(30))
+        v["is_rtl"].trace_add("write", lambda *_a: self._schedule_canvas_render(30))
 
         chk_row = tk.Frame(body, bg=BG_SURFACE)
         chk_row.grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
@@ -1321,6 +1358,14 @@ class BotDesktopWindow:
     # Data Binding & Canvas Interactions
     # ------------------------------------------------------------------
     def _populate_config_fields(self, cfg: dict[str, Any]) -> None:
+        self._populating_fields = True
+        try:
+            self._populate_config_fields_inner(cfg)
+        finally:
+            self._populating_fields = False
+        self._render_live_canvas()
+
+    def _populate_config_fields_inner(self, cfg: dict[str, Any]) -> None:
         self._raw_config = json.loads(json.dumps(cfg))
         self.var_price_mode.set(cfg.get("price_mode", "both"))
         self.var_timezone.set(cfg.get("timezone", "Asia/Tehran"))
@@ -1470,7 +1515,7 @@ class BotDesktopWindow:
         chosen = colorchooser.askcolor(color=initial, parent=self.root, title="Select Text Color")
         if chosen and chosen[1]:
             target_var.set(chosen[1].upper())
-            self._redraw_canvas_markers()
+            self._render_live_canvas()
 
     def _select_layer(self, layer_key: str) -> None:
         self._selected_layer = layer_key
@@ -1479,7 +1524,7 @@ class BotDesktopWindow:
                 btn.configure(bg=ACCENT, fg=ACCENT_TEXT)
             else:
                 btn.configure(bg=BG_ELEVATED, fg=TEXT_PRIMARY)
-        self._redraw_canvas_markers()
+        self._render_live_canvas()
 
     def _load_template_canvas(self) -> None:
         self._template_info = self.controller.get_template_info()
@@ -1497,71 +1542,297 @@ class BotDesktopWindow:
         tpl_path = Path(self._template_info["path"])
         if tpl_path.is_file():
             with Image.open(tpl_path) as img:
-                resized = img.convert("RGB").resize((disp_w, disp_h), Image.Resampling.LANCZOS)
-            self._tpl_photo = ImageTk.PhotoImage(resized)
+                self._base_tpl_rgba = img.convert("RGBA")
         else:
+            self._base_tpl_rgba = None
             self._tpl_photo = None
 
-        self._redraw_canvas_markers()
+        self._render_live_canvas()
 
-    def _redraw_canvas_markers(self) -> None:
+    def _schedule_canvas_render(self, delay_ms: int = 50) -> None:
+        if self._populating_fields or not hasattr(self, "layout_canvas"):
+            return
+        if self._render_after_id is not None:
+            with suppress(tk.TclError):
+                self.root.after_cancel(self._render_after_id)
+            self._render_after_id = None
+        self._render_after_id = self.root.after(delay_ms, self._flush_scheduled_render)
+
+    def _flush_scheduled_render(self) -> None:
+        self._render_after_id = None
+        self._render_live_canvas()
+
+    def _on_coord_var_changed(self) -> None:
+        if self._populating_fields or not hasattr(self, "layout_canvas"):
+            return
+        self._render_live_canvas()
+
+    def _collect_image_preview_config(self) -> tuple[str, dict[str, Any]]:
+        price_mode = self.var_price_mode.get().strip().lower()
+        if price_mode not in ("usd", "irt", "both"):
+            price_mode = "both"
+
+        img = json.loads(json.dumps(self._raw_config.get("image", {})))
+        aspect = self.var_aspect_ratio.get().strip() or "original"
+        if aspect in ("original", "9:16", "4:5", "1:1"):
+            img["target_aspect_ratio"] = aspect
+        tpl_path = self.var_tpl_path.get().strip()
+        if tpl_path:
+            img["template_path"] = tpl_path
+        en_global = self.var_en_font_global.get().strip()
+        fa_global = self.var_fa_font_global.get().strip()
+        if en_global:
+            img["en_font_path"] = en_global
+        if fa_global:
+            img["fa_font_path"] = fa_global
+
+        for lkey in ("usd_price", "irt_price", "datetime_text"):
+            blk = img.setdefault(lkey, {})
+            v = self.layer_vars[lkey]
+            blk["left_x"] = int(float(v["left_x"].get()))
+            blk["center_y"] = int(float(v["center_y"].get()))
+            font_sz = int(float(v["font_size"].get()))
+            if font_sz < 8 or font_sz > 400:
+                raise ValueError(f"font_size out of range: {font_sz}")
+            blk["font_size"] = font_sz
+
+            color = str(v["color"].get()).strip()
+            if not re.match(r"^#[0-9a-fA-F]{6}$", color):
+                color = "#FFFFFF"
+            blk["color"] = color
+            blk["persian_digits"] = bool(v["persian_digits"].get())
+            blk["is_rtl"] = bool(v["is_rtl"].get())
+
+            en_f = str(v["en_font"].get()).strip()
+            fa_f = str(v["fa_font"].get()).strip()
+            if en_f:
+                blk["en_font_path"] = en_f
+            else:
+                blk.pop("en_font_path", None)
+            if fa_f:
+                blk["fa_font_path"] = fa_f
+            else:
+                blk.pop("fa_font_path", None)
+
+            if lkey == "datetime_text":
+                blk["enabled"] = bool(v["enabled"].get())
+                blk["format"] = str(v["format"].get())
+                blk["time_format"] = str(v["time_format"].get())
+                blk["jalali_date_format"] = str(v["jalali_date_format"].get())
+            else:
+                blk["prefix"] = str(v["prefix"].get())
+                blk["suffix"] = str(v["suffix"].get())
+
+        full_cfg = json.loads(json.dumps(self._raw_config))
+        full_cfg["price_mode"] = price_mode
+        full_cfg["image"] = img
+        norm = normalize_config_paths(full_cfg)
+        return price_mode, norm["image"]
+
+    def _render_live_canvas(self) -> None:
         if not hasattr(self, "layout_canvas"):
             return
+        disp_w, disp_h = self._canvas_size
+        preview_ok = False
+        try:
+            price_mode, image_cfg = self._collect_image_preview_config()
+            rendered_img, boxes = (
+                self.controller.orchestrator.image_generator.render_story_preview(
+                    image_cfg=image_cfg,
+                    price_mode=price_mode,
+                    usd_price=self._sample_usd,
+                    irt_price=self._sample_irt,
+                    rendered_at=datetime.now(self.controller.orchestrator.tz),
+                    base_canvas=self._base_tpl_rgba,
+                )
+            )
+            self._canvas_boxes = boxes
+            # Keep canvas aspect ratio synced if template/aspect ratio changed
+            rw, rh = rendered_img.size
+            if rw > 0 and rh > 0:
+                scale = min(360 / rw, 500 / rh)
+                new_dw, new_dh = max(120, round(rw * scale)), max(120, round(rh * scale))
+                if (new_dw, new_dh) != self._canvas_size or abs(scale - self._canvas_scale) > 1e-6:
+                    self._canvas_scale = scale
+                    self._canvas_size = (new_dw, new_dh)
+                    disp_w, disp_h = new_dw, new_dh
+                    self.layout_canvas.configure(width=disp_w, height=disp_h)
+
+            resample = (
+                Image.Resampling.BILINEAR
+                if self._dragging_canvas
+                else Image.Resampling.LANCZOS
+            )
+            scaled_preview = rendered_img.resize((disp_w, disp_h), resample)
+            self._tpl_photo = ImageTk.PhotoImage(scaled_preview)
+            preview_ok = True
+        except Exception:  # noqa: BLE001
+            if self._base_tpl_rgba is not None and self._tpl_photo is None:
+                fallback = self._base_tpl_rgba.convert("RGB").resize(
+                    (disp_w, disp_h), Image.Resampling.BILINEAR
+                )
+                self._tpl_photo = ImageTk.PhotoImage(fallback)
+
         self.layout_canvas.delete("all")
         if self._tpl_photo is not None:
             self.layout_canvas.create_image(0, 0, anchor="nw", image=self._tpl_photo)
 
-        samples = {
-            "usd_price": "$98,450",
-            "irt_price": "120,500,000 IRT",
-            "datetime_text": "1405/09/26 - 17:45",
-        }
-        disp_w, disp_h = self._canvas_size
+        # Draw bounding boxes & alignment guides on top of the live rendered image
         for lkey in ("usd_price", "irt_price", "datetime_text"):
+            box = self._canvas_boxes.get(lkey)
+            is_sel = lkey == self._selected_layer
+            if box is not None:
+                bx0, by0, bx1, by1 = (c * self._canvas_scale for c in box)
+                self.layout_canvas.create_rectangle(
+                    bx0 - 3,
+                    by0 - 3,
+                    bx1 + 3,
+                    by1 + 3,
+                    outline=ACCENT if is_sel else "#52525B",
+                    width=2 if is_sel else 1,
+                    dash=() if is_sel else (2, 3),
+                )
+
             v = self.layer_vars.get(lkey)
             if not v:
                 continue
             try:
-                lx = float(v["left_x"].get()) * self._canvas_scale
-                cy = float(v["center_y"].get()) * self._canvas_scale
+                raw_x = float(v["left_x"].get())
+                raw_y = float(v["center_y"].get())
             except ValueError:
                 continue
-            color = str(v["color"].get() or "#FFFFFF")
-            if not re.match(r"^#[0-9a-fA-F]{6}$", color):
-                color = "#FFFFFF"
-            is_sel = lkey == self._selected_layer
+            lx = raw_x * self._canvas_scale
+            cy = raw_y * self._canvas_scale
+
             if is_sel:
                 self.layout_canvas.create_line(lx, 0, lx, disp_h, fill=ACCENT, dash=(3, 3))
                 self.layout_canvas.create_line(0, cy, disp_w, cy, fill=ACCENT, dash=(3, 3))
 
             self.layout_canvas.create_oval(
-                lx - 4, cy - 4, lx + 4, cy + 4,
+                lx - 4,
+                cy - 4,
+                lx + 4,
+                cy + 4,
                 fill=ACCENT if is_sel else BLUE,
                 outline="#FFFFFF",
                 width=1,
             )
-            self.layout_canvas.create_text(
-                lx + 8,
-                cy,
-                text=samples[lkey],
-                anchor="w",
-                fill=color,
-                font=("Segoe UI", 10, "bold" if is_sel else "normal"),
-            )
 
-    def _on_canvas_click_or_drag(self, event: tk.Event[tk.Canvas]) -> None:
+            if not preview_ok:
+                color = str(v["color"].get() or "#FFFFFF")
+                if not re.match(r"^#[0-9a-fA-F]{6}$", color):
+                    color = "#FFFFFF"
+                self.layout_canvas.create_text(
+                    lx + 8,
+                    cy,
+                    text=lkey,
+                    anchor="w",
+                    fill=color,
+                    font=("Segoe UI", 9, "bold" if is_sel else "normal"),
+                )
+
+        # Compact coordinate badge in top-left of canvas for the active layer
+        sel_v = self.layer_vars.get(self._selected_layer)
+        if sel_v:
+            badge_txt = f"{self._selected_layer}: ({sel_v['left_x'].get()}, {sel_v['center_y'].get()})"
+            self.layout_canvas.create_rectangle(6, 6, 8 + len(badge_txt) * 6.5, 24, fill="#0A0A0C", outline=BORDER_HAIRLINE)
+            self.layout_canvas.create_text(10, 15, text=badge_txt, anchor="w", fill=ACCENT, font=FONT_MONO)
+
+    def _redraw_canvas_markers(self) -> None:
+        self._render_live_canvas()
+
+    def _on_canvas_press(self, event: tk.Event[tk.Canvas]) -> None:
         self._dragging_canvas = True
         disp_w, disp_h = self._canvas_size
         cx = max(0, min(disp_w, event.x))
         cy = max(0, min(disp_h, event.y))
-        real_x = round(cx / self._canvas_scale)
-        real_y = round(cy / self._canvas_scale)
+        real_x = cx / self._canvas_scale
+        real_y = cy / self._canvas_scale
+
+        # Hit-test rendered overlay bounding boxes so user can grab any layer directly
+        hit_layer: str | None = None
+        pad = max(16.0, 10.0 / max(0.05, self._canvas_scale))
+        for lkey in ("usd_price", "irt_price", "datetime_text"):
+            box = self._canvas_boxes.get(lkey)
+            if box is None:
+                continue
+            bx0, by0, bx1, by1 = box
+            if (bx0 - pad) <= real_x <= (bx1 + pad) and (by0 - pad) <= real_y <= (by1 + pad):
+                hit_layer = lkey
+                break
+
+        if hit_layer is not None:
+            if hit_layer != self._selected_layer:
+                self._selected_layer = hit_layer
+                for k, btn in self._layer_btns.items():
+                    btn.configure(
+                        bg=ACCENT if k == hit_layer else BG_ELEVATED,
+                        fg=ACCENT_TEXT if k == hit_layer else TEXT_PRIMARY,
+                    )
+            v = self.layer_vars[hit_layer]
+            try:
+                cur_x = float(v["left_x"].get())
+                cur_y = float(v["center_y"].get())
+                self._drag_dx = real_x - cur_x
+                self._drag_dy = real_y - cur_y
+            except ValueError:
+                self._drag_dx = 0.0
+                self._drag_dy = 0.0
+            self._render_live_canvas()
+            return
+
+        # Clicked empty space -> snap currently selected layer right here and drag 1:1
+        self._drag_dx = 0.0
+        self._drag_dy = 0.0
+        v = self.layer_vars[self._selected_layer]
+        v["left_x"].set(str(round(real_x)))
+        v["center_y"].set(str(round(real_y)))
+
+    def _on_canvas_drag(self, event: tk.Event[tk.Canvas]) -> None:
+        self._dragging_canvas = True
+        disp_w, disp_h = self._canvas_size
+        cx = max(0, min(disp_w, event.x))
+        cy = max(0, min(disp_h, event.y))
+        real_x = round((cx / self._canvas_scale) - self._drag_dx)
+        real_y = round((cy / self._canvas_scale) - self._drag_dy)
+        real_x = max(0, min(self._template_info.get("width", 1920), real_x))
+        real_y = max(0, min(self._template_info.get("height", 2560), real_y))
         v = self.layer_vars[self._selected_layer]
         v["left_x"].set(str(real_x))
         v["center_y"].set(str(real_y))
 
     def _on_canvas_release(self, _event: tk.Event[tk.Canvas]) -> None:
-        self._dragging_canvas = False
+        if self._dragging_canvas:
+            self._dragging_canvas = False
+            self._render_live_canvas()
+
+    def _on_fetch_live_prices(self) -> None:
+        self._set_status("Fetching live BTC USD/IRT prices for placement preview...")
+        price_cfg = json.loads(json.dumps(self.controller.orchestrator.config["price"]))
+
+        def _worker() -> None:
+            try:
+                usd_str, irt_str = self.controller.fetch_live_sample_prices(
+                    price_cfg=price_cfg, price_mode="both"
+                )
+                self.root.after(0, lambda: self._apply_live_sample_prices(usd_str, irt_str))
+            except Exception as exc:  # noqa: BLE001
+                err_msg = str(exc)
+                self.root.after(
+                    0,
+                    lambda: self._set_status(f"Live price fetch failed: {err_msg}", is_error=True),
+                )
+
+        threading.Thread(target=_worker, name="gui-live-sample-prices", daemon=True).start()
+
+    def _apply_live_sample_prices(self, usd_str: str | None, irt_str: str | None) -> None:
+        if usd_str:
+            self._sample_usd = usd_str
+        if irt_str:
+            self._sample_irt = irt_str
+        self._render_live_canvas()
+        parts = [p for p in (usd_str, irt_str) if p]
+        self._set_status(f"Live preview prices updated: {' | '.join(parts)}")
 
     # ------------------------------------------------------------------
     # Actions & Background Tasks
@@ -1682,6 +1953,13 @@ class BotDesktopWindow:
         threading.Thread(target=_worker, name="gui-test-render", daemon=True).start()
 
     def _show_render_preview(self, res: dict[str, Any]) -> None:
+        if res.get("usd_price"):
+            self._sample_usd = str(res["usd_price"])
+        if res.get("irt_price"):
+            self._sample_irt = str(res["irt_price"])
+        if hasattr(self, "layout_canvas"):
+            self._render_live_canvas()
+
         parts = []
         if res.get("usd_price"):
             parts.append(f"{res['usd_price']} ({res.get('usd_source')})")

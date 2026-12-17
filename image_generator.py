@@ -157,14 +157,21 @@ class ImageGenerator:
 
     def __init__(self, timezone_name: str = "Asia/Tehran") -> None:
         self.tz = ZoneInfo(timezone_name)
+        self._font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
 
     def _load_font(self, font_path: str | Path, font_size: int) -> ImageFont.FreeTypeFont:
         resolved = Path(font_path)
+        cache_key = (str(resolved), int(font_size))
+        cached = self._font_cache.get(cache_key)
+        if cached is not None:
+            return cached
         if not resolved.is_file():
             raise FileNotFoundError(
                 f"Font file not found at '{resolved}'. Place the configured .ttf/.otf font there."
             )
-        return ImageFont.truetype(str(resolved), size=int(font_size))
+        font = ImageFont.truetype(str(resolved), size=int(font_size))
+        self._font_cache[cache_key] = font
+        return font
 
     def _resolve_font_paths(
         self,
@@ -197,12 +204,12 @@ class ImageGenerator:
         font_size: int,
         color: tuple[int, int, int, int],
         is_rtl: bool = False,
-    ) -> None:
-        """Shape text, split by script, align baselines, and anchor leftmost ink edge at left_x."""
+    ) -> tuple[float, float, float, float] | None:
+        """Shape text, split by script, align baselines, anchor at left_x, and return ink bbox."""
         shaped_text = shape_rtl_text(text, force_rtl=is_rtl)
         runs = split_script_runs(shaped_text)
         if not runs:
-            return
+            return None
 
         loaded_fonts: dict[str, ImageFont.FreeTypeFont] = {}
         for _, script in runs:
@@ -219,24 +226,31 @@ class ImageGenerator:
         measured: list[tuple[str, ImageFont.FreeTypeFont, int, float]] = []
         min_left: float | None = None
         min_top: float | None = None
+        max_right: float | None = None
         max_bottom: float | None = None
 
         for run_text, script in runs:
             font = loaded_fonts[script]
             ascent, _ = font.getmetrics()
-            b_left, b_top, _, b_bottom = draw.textbbox(
+            b_left, b_top, b_right, b_bottom = draw.textbbox(
                 (cursor_x, -ascent),
                 run_text,
                 font=font,
             )
             min_left = b_left if min_left is None else min(min_left, b_left)
             min_top = b_top if min_top is None else min(min_top, b_top)
+            max_right = b_right if max_right is None else max(max_right, b_right)
             max_bottom = b_bottom if max_bottom is None else max(max_bottom, b_bottom)
 
             measured.append((run_text, font, ascent, cursor_x))
             cursor_x += float(draw.textlength(run_text, font=font))
 
-        assert min_left is not None and min_top is not None and max_bottom is not None
+        assert (
+            min_left is not None
+            and min_top is not None
+            and max_right is not None
+            and max_bottom is not None
+        )
         shift_x = left_x - min_left
         baseline_y = center_y - ((min_top + max_bottom) / 2.0)
 
@@ -248,6 +262,13 @@ class ImageGenerator:
                 fill=color,
             )
 
+        return (
+            left_x,
+            min_top + baseline_y,
+            max_right + shift_x,
+            max_bottom + baseline_y,
+        )
+
     def _render_text_block(
         self,
         draw: ImageDraw.ImageDraw,
@@ -256,7 +277,7 @@ class ImageGenerator:
         block_cfg: dict[str, Any],
         default_rtl: bool = False,
         default_persian_digits: bool = False,
-    ) -> None:
+    ) -> tuple[float, float, float, float] | None:
         display_text = (
             f"{block_cfg.get('prefix', '')}"
             f"{raw_text}"
@@ -267,7 +288,7 @@ class ImageGenerator:
 
         en_font_path, fa_font_path = self._resolve_font_paths(image_cfg, block_cfg)
         color = parse_color(block_cfg.get("color", "#FFFFFF"))
-        self._draw_left_aligned_text(
+        return self._draw_left_aligned_text(
             draw=draw,
             text=display_text,
             left_x=float(block_cfg["left_x"]),
@@ -321,6 +342,92 @@ class ImageGenerator:
         top = (height - new_height) // 2
         return image.crop((0, top, width, top + new_height))
 
+    def render_story_preview(
+        self,
+        image_cfg: dict[str, Any],
+        price_mode: str = "usd",
+        usd_price: str | None = None,
+        irt_price: str | None = None,
+        rendered_at: datetime | None = None,
+        base_canvas: Image.Image | None = None,
+    ) -> tuple[Image.Image, dict[str, tuple[float, float, float, float]]]:
+        """Render Story image in memory and return (RGB Image, layer ink bounding boxes)."""
+        mode = str(price_mode).strip().lower()
+        if mode not in VALID_PRICE_MODES:
+            raise ValueError(
+                f"Unsupported price_mode '{price_mode}'; expected one of {sorted(VALID_PRICE_MODES)}."
+            )
+
+        now_tehran = rendered_at or datetime.now(self.tz)
+        if base_canvas is not None:
+            canvas = base_canvas.copy()
+        else:
+            template_path = Path(image_cfg.get("template_path", "assets/template.png"))
+            if not template_path.is_file():
+                raise FileNotFoundError(
+                    f"Template image not found at '{template_path}'. "
+                    "Provide your pre-designed Story template at assets/template.png (or update config.json)."
+                )
+            with Image.open(template_path) as src_img:
+                canvas = src_img.convert("RGBA")
+
+        draw = ImageDraw.Draw(canvas)
+        boxes: dict[str, tuple[float, float, float, float]] = {}
+
+        if mode in ("usd", "both") and usd_price:
+            usd_cfg = image_cfg.get("usd_price") or image_cfg.get("price_text")
+            if not isinstance(usd_cfg, dict):
+                raise ValueError("Missing 'image.usd_price' configuration section.")
+            bbox = self._render_text_block(
+                draw=draw,
+                raw_text=usd_price,
+                image_cfg=image_cfg,
+                block_cfg=usd_cfg,
+                default_rtl=False,
+                default_persian_digits=False,
+            )
+            if bbox is not None:
+                boxes["usd_price"] = bbox
+
+        if mode in ("irt", "both") and irt_price:
+            irt_cfg = image_cfg.get("irt_price")
+            if not isinstance(irt_cfg, dict):
+                raise ValueError("Missing 'image.irt_price' configuration section.")
+            bbox = self._render_text_block(
+                draw=draw,
+                raw_text=irt_price,
+                image_cfg=image_cfg,
+                block_cfg=irt_cfg,
+                default_rtl=True,
+                default_persian_digits=True,
+            )
+            if bbox is not None:
+                boxes["irt_price"] = bbox
+
+        dt_cfg = image_cfg.get("datetime_text", {})
+        if bool(dt_cfg.get("enabled", True)):
+            placeholders = build_time_placeholders(now_tehran, dt_cfg)
+            dt_format = str(dt_cfg.get("format", "{jalali_date} - {time}"))
+            dt_display = dt_format.format(**placeholders)
+            bbox = self._render_text_block(
+                draw=draw,
+                raw_text=dt_display,
+                image_cfg=image_cfg,
+                block_cfg=dt_cfg,
+                default_rtl=True,
+                default_persian_digits=bool(dt_cfg.get("persian_digits", False)),
+            )
+            if bbox is not None:
+                boxes["datetime_text"] = bbox
+
+        canvas = self._enforce_story_aspect_ratio(
+            canvas,
+            str(image_cfg.get("target_aspect_ratio", "original")),
+        )
+        background = Image.new("RGB", canvas.size, (0, 0, 0))
+        background.paste(canvas, mask=canvas.split()[3])
+        return background, boxes
+
     def render_story_image(
         self,
         image_cfg: dict[str, Any],
@@ -330,79 +437,17 @@ class ImageGenerator:
         rendered_at: datetime | None = None,
     ) -> Path:
         """Render active price(s) and Tehran/Jalali date to a Story JPEG in data/temp/."""
-        mode = str(price_mode).strip().lower()
-        if mode not in VALID_PRICE_MODES:
-            raise ValueError(
-                f"Unsupported price_mode '{price_mode}'; expected one of {sorted(VALID_PRICE_MODES)}."
-            )
-
         now_tehran = rendered_at or datetime.now(self.tz)
-        template_path = Path(image_cfg.get("template_path", "assets/template.png"))
-        if not template_path.is_file():
-            raise FileNotFoundError(
-                f"Template image not found at '{template_path}'. "
-                "Provide your pre-designed Story template at assets/template.png (or update config.json)."
-            )
-
         output_dir = Path(image_cfg.get("output_dir", "data/temp"))
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        with Image.open(template_path) as src_img:
-            canvas = src_img.convert("RGBA")
-
-        draw = ImageDraw.Draw(canvas)
-
-        # Render USD price if enabled by price_mode
-        if mode in ("usd", "both") and usd_price:
-            usd_cfg = image_cfg.get("usd_price") or image_cfg.get("price_text")
-            if not isinstance(usd_cfg, dict):
-                raise ValueError("Missing 'image.usd_price' configuration section.")
-            self._render_text_block(
-                draw=draw,
-                raw_text=usd_price,
-                image_cfg=image_cfg,
-                block_cfg=usd_cfg,
-                default_rtl=False,
-                default_persian_digits=False,
-            )
-
-        # Render Iranian Toman/Rial price if enabled by price_mode (with Persian/RTL shaping)
-        if mode in ("irt", "both") and irt_price:
-            irt_cfg = image_cfg.get("irt_price")
-            if not isinstance(irt_cfg, dict):
-                raise ValueError("Missing 'image.irt_price' configuration section.")
-            self._render_text_block(
-                draw=draw,
-                raw_text=irt_price,
-                image_cfg=image_cfg,
-                block_cfg=irt_cfg,
-                default_rtl=True,
-                default_persian_digits=True,
-            )
-
-        # Render Tehran time / Jalali date overlay if enabled
-        dt_cfg = image_cfg.get("datetime_text", {})
-        if bool(dt_cfg.get("enabled", True)):
-            placeholders = build_time_placeholders(now_tehran, dt_cfg)
-            dt_format = str(dt_cfg.get("format", "{jalali_date} - {time}"))
-            dt_display = dt_format.format(**placeholders)
-            self._render_text_block(
-                draw=draw,
-                raw_text=dt_display,
-                image_cfg=image_cfg,
-                block_cfg=dt_cfg,
-                default_rtl=True,
-                default_persian_digits=bool(dt_cfg.get("persian_digits", False)),
-            )
-
-        canvas = self._enforce_story_aspect_ratio(
-            canvas,
-            str(image_cfg.get("target_aspect_ratio", "original")),
+        background, _ = self.render_story_preview(
+            image_cfg=image_cfg,
+            price_mode=price_mode,
+            usd_price=usd_price,
+            irt_price=irt_price,
+            rendered_at=now_tehran,
         )
-
-        # Flatten onto opaque RGB background for Instagram-compliant JPEG export
-        background = Image.new("RGB", canvas.size, (0, 0, 0))
-        background.paste(canvas, mask=canvas.split()[3])
 
         filename = f"btc_story_{now_tehran.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}.jpg"
         output_path = output_dir / filename
